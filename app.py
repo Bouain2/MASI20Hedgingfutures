@@ -905,8 +905,8 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
                             target_date: date, data_dir: Path) -> str:
     """
     Append (or upsert) one scraped row into <ticker>.xlsx.
-    ONLY called when market is CLOSED (captures official closing price).
-    Always enforces the exact ALL_COLS column schema — never adds extra columns.
+    Writes ALL available fields from the scrape — open, high, low, volume,
+    qty, n_trans, capitalisation, price.  Never silently drops columns.
     """
     if not is_valid_trading_day(target_date):
         return (f"⛔ {ticker}: {target_date.strftime('%d/%m/%Y')} est un jour "
@@ -916,43 +916,57 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
     if scrape.get("price") is None:
         return f"❌ {ticker}: pas de prix — {scrape.get('error','?')[:80]}"
 
-    path      = data_dir / f"{ticker}.xlsx"
-    inst_name = TICKER_NAMES.get(ticker, ticker)
+    path        = data_dir / f"{ticker}.xlsx"
+    inst_name   = TICKER_NAMES.get(ticker, ticker)
     is_backfill = scrape.get("_is_backfill", False)
 
-    # Check if we have a full session (not just price + cap)
-    has_session = not is_backfill and any(
-        scrape.get(k) is not None
-        for k in ("open", "high", "low", "volume_mad", "qty_traded")
-    )
-
+    # Build the new row — write EVERY field the scraper returned, no suppression
     new_row = {
         COL_DATE:   target_date.strftime("%d/%m/%Y"),
         COL_INST:   inst_name,
         COL_TICK:   ticker,
-        COL_OPEN:   scrape.get("open")         if has_session else None,
+        COL_OPEN:   scrape.get("open"),
         COL_CLOSE:  scrape.get("price"),
-        COL_HIGH:   scrape.get("high")         if has_session else None,
-        COL_LOW:    scrape.get("low")          if has_session else None,
-        COL_QTY:    scrape.get("qty_traded")   if has_session else None,
-        COL_VOL:    scrape.get("volume_mad")   if has_session else None,
-        COL_NTRANS: scrape.get("n_trans")      if has_session else None,
+        COL_HIGH:   scrape.get("high"),
+        COL_LOW:    scrape.get("low"),
+        COL_QTY:    scrape.get("qty_traded"),
+        COL_VOL:    scrape.get("volume_mad"),
+        COL_NTRANS: scrape.get("n_trans"),
         COL_CAP:    scrape.get("capitalisation"),
         COL_ADJ:    scrape.get("price"),
     }
 
+    # Determine completeness for the status tag only
+    has_session = any(
+        scrape.get(k) is not None
+        for k in ("open", "high", "low", "volume_mad", "qty_traded")
+    )
+    tag = "(backfill)" if is_backfill else ("(complet)" if has_session else "(prix seul)")
+
     def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
-        """Normalise columns to ALL_COLS schema — remove extras, add missing."""
+        """
+        Normalise to ALL_COLS schema:
+        - Strip whitespace from column names
+        - Drop unnamed / numeric index columns
+        - Drop any row where the Séance cell equals 'Séance' (duplicate header)
+        - Enforce ALL_COLS column order, add missing cols as NaN
+        """
         df.columns = [str(c).strip() for c in df.columns]
-        # Drop unnamed / numeric index columns
+        # Drop unnamed/numeric columns
         df = df.loc[:, ~df.columns.str.match(r'^\d+\.?\d*$|^nan$|^None$')]
-        # Keep only recognised columns in ALL_COLS order
+        # Drop stale header rows (row where COL_DATE == 'Séance' or COL_CLOSE == 'Dernier Cours')
+        date_col = COL_DATE if COL_DATE in df.columns else df.columns[0]
+        df = df[df[date_col].astype(str).str.strip() != date_col]
+        df = df[df[date_col].astype(str).str.strip() != "Séance"]
+        # Keep only recognised columns in order
         keep = [c for c in ALL_COLS if c in df.columns]
         df = df[keep]
-        # Add any missing cols as None
         for col in ALL_COLS:
             if col not in df.columns:
                 df[col] = None
+        # Convert numeric columns from str (read_excel dtype={date:str} keeps others as-is)
+        for col in ALL_COLS[3:]:   # skip Séance, Instrument, Ticker
+            df[col] = pd.to_numeric(df[col], errors="coerce")
         return df[ALL_COLS]
 
     if path.exists():
@@ -966,19 +980,18 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
         mask = df["_dt"].dt.date == target_date
 
         if mask.any():
-            # Upsert: only overwrite None values or update with better data
-            field_map = {COL_CLOSE: scrape.get("price"),
-                         COL_ADJ:   scrape.get("price"),
-                         COL_CAP:   scrape.get("capitalisation")}
-            if has_session:
-                field_map.update({
-                    COL_OPEN:   scrape.get("open"),
-                    COL_HIGH:   scrape.get("high"),
-                    COL_LOW:    scrape.get("low"),
-                    COL_VOL:    scrape.get("volume_mad"),
-                    COL_QTY:    scrape.get("qty_traded"),
-                    COL_NTRANS: scrape.get("n_trans"),
-                })
+            # Upsert: write every non-None scraped value into the existing row
+            field_map = {
+                COL_OPEN:   scrape.get("open"),
+                COL_CLOSE:  scrape.get("price"),
+                COL_HIGH:   scrape.get("high"),
+                COL_LOW:    scrape.get("low"),
+                COL_QTY:    scrape.get("qty_traded"),
+                COL_VOL:    scrape.get("volume_mad"),
+                COL_NTRANS: scrape.get("n_trans"),
+                COL_CAP:    scrape.get("capitalisation"),
+                COL_ADJ:    scrape.get("price"),
+            }
             for col, val in field_map.items():
                 if val is not None and col in df.columns:
                     df.loc[mask, col] = val
@@ -987,24 +1000,23 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
                 df[ALL_COLS].to_excel(path, index=False)
             except PermissionError:
                 return f"🔒 {ticker}: verrouillé — fermez {path.name}"
-            tag = "(backfill)" if is_backfill else ("(complet)" if has_session else "(prix seul)")
             return f"✅ {ticker}: updated {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
         else:
             df = df.drop(columns=["_dt"])
-            combined = pd.concat([pd.DataFrame([new_row], columns=ALL_COLS), df],
-                                  ignore_index=True)
+            combined = pd.concat(
+                [pd.DataFrame([new_row], columns=ALL_COLS), df],
+                ignore_index=True
+            )
             try:
                 combined[ALL_COLS].to_excel(path, index=False)
             except PermissionError:
                 return f"🔒 {ticker}: verrouillé — fermez {path.name}"
-            tag = "(backfill)" if is_backfill else ("(complet)" if has_session else "(prix seul)")
             return f"✅ {ticker}: added {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
     else:
         try:
             pd.DataFrame([new_row], columns=ALL_COLS).to_excel(path, index=False)
         except PermissionError:
             return f"🔒 {ticker}: verrouillé — fermez {path.name}"
-        tag = "(complet)" if has_session else "(prix seul)"
         return f"✅ {ticker}: created {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
 
 
