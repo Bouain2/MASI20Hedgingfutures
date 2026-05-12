@@ -206,6 +206,8 @@ LIQ_PREFILTER   = 0.05
 N_ASSETS        = 10
 N_MCMC          = 600
 MCMC_BURNIN     = 150
+VOL_MAX_DEFAULT = 0.20   # 20% annualised — default volatility ceiling
+JUMP_WORST_FRAC = 0.20   # exclude worst 20% most-jumpy stocks by BNS score
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  ══ 1.  DATA LOADING  ══════════════════════════════════════════════════════
@@ -1380,29 +1382,414 @@ def compute_liquidity(prices: pd.DataFrame, volumes: pd.DataFrame,
 #  ══ 4.  OPTIMISATION  ═══════════════════════════════════════════════════════
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _eligible(r_stocks, liq_df, measure, prefilter):
-    if liq_df is None or measure not in liq_df.columns:
-        return r_stocks.columns.tolist(), None
-    eligible = [t for t in r_stocks.columns
-                if t in liq_df.index and liq_df.loc[t, measure] >= prefilter]
-    if len(eligible) < 3:
-        eligible = (liq_df[measure].nlargest(max(len(liq_df)//2, 3))
-                    .index.tolist())
-        eligible = [t for t in eligible if t in r_stocks.columns]
-    l_arr = np.array([liq_df.loc[t, measure] if t in liq_df.index else 0.0
-                      for t in eligible])
+# ── 4a. BNS jump scores (Barndorff-Nielsen & Shephard relative ranking) ──────
+
+def compute_jump_scores(returns: pd.DataFrame,
+                        worst_frac: float = JUMP_WORST_FRAC) -> dict:
+    """
+    BNS jump score per stock.  Stocks are RANKED; the worst `worst_frac`
+    fraction is excluded.  At least 3 stocks are always kept.
+
+    Score = mean(max(RV_t / BPV_t − 1, 0))
+      RV_t  = r_t²
+      BPV_t = (π/2) |r_t| |r_{t-1}|
+
+    Relative approach is correct for MASI20 thin-trading data: ALL stocks
+    show elevated absolute BNS — we select relatively smoother ones.
+    """
+    scores: dict[str, float] = {}
+    for t in returns.columns:
+        r = returns[t].dropna().values
+        if len(r) < 10:
+            scores[t] = 0.0
+            continue
+        abs_r   = np.abs(r)
+        rv_day  = r[1:] ** 2
+        bpv_day = (np.pi / 2) * abs_r[1:] * abs_r[:-1]
+        bpv_safe = np.where(bpv_day > 1e-20, bpv_day, np.nan)
+        ratio   = rv_day / bpv_safe
+        excess  = np.nanmean(np.maximum(ratio - 1.0, 0.0))
+        scores[t] = float(excess) if np.isfinite(excess) else 0.0
+
+    n_total  = len(scores)
+    ranked   = sorted(scores.items(), key=lambda x: -x[1])
+    n_excl   = min(int(np.floor(n_total * worst_frac)), n_total - 3)
+    n_excl   = max(n_excl, 0)
+    excl_set = {t for t, _ in ranked[:n_excl]}
+
+    results: dict[str, dict] = {}
+    for rank_i, (t, score) in enumerate(ranked, 1):
+        results[t] = {
+            "bns_score": round(score, 6),
+            "rank":      rank_i,
+            "excluded":  t in excl_set,
+            "n_obs":     int(returns[t].dropna().shape[0]),
+        }
+    return results
+
+
+# ── 4b. Volatility constraint helpers ────────────────────────────────────────
+
+def _check_vol_feasibility(X: np.ndarray,
+                            vol_max: float | None) -> tuple[float | None, float]:
+    """
+    Compute min-variance portfolio vol on the eligible universe.
+    If vol_max is infeasible, return (None, min_vol) — constraint auto-relaxed.
+    """
+    N     = X.shape[1]
+    Sigma = np.cov(X.T)
+    ann   = np.sqrt(252)
+
+    res = minimize(
+        lambda w: float(w @ Sigma @ w),
+        np.ones(N) / N,
+        jac=lambda w: 2 * Sigma @ w,
+        method="SLSQP",
+        bounds=[(0, 1)] * N,
+        constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}],
+        options={"ftol": 1e-10, "maxiter": 1000},
+    )
+    min_vol = float(np.sqrt(max(res.x @ Sigma @ res.x, 0.0))) * ann \
+              if res.success else float(np.sqrt(max(np.ones(N)/N @ Sigma @ np.ones(N)/N, 0.0))) * ann
+
+    if vol_max is None:
+        return None, min_vol
+    if min_vol > vol_max:
+        return None, min_vol   # infeasible — relax
+    return vol_max, min_vol
+
+
+def _vol_constraint_dict(Sigma: np.ndarray,
+                          eff_vol_max: float | None) -> dict | None:
+    if eff_vol_max is None:
+        return None
+    ann = np.sqrt(252)
+    return {"type": "ineq",
+            "fun": lambda w: float(eff_vol_max
+                                   - np.sqrt(max(w @ Sigma @ w, 0.0)) * ann)}
+
+
+def _portfolio_vol(w: np.ndarray, X: np.ndarray) -> float:
+    Sigma = np.cov(X.T)
+    return float(np.sqrt(max(w @ Sigma @ w, 0.0))) * np.sqrt(252)
+
+
+# ── 4c. Eligible universe (liquidity + jump filter) ──────────────────────────
+
+def _eligible(r_stocks: pd.DataFrame,
+              liq_df:     pd.DataFrame | None,
+              measure:    str,
+              prefilter:  float,
+              jump_flags: dict | None = None) -> tuple[list[str], np.ndarray | None]:
+    all_tickers = r_stocks.columns.tolist()
+
+    # Liquidity pre-filter
+    if liq_df is not None and measure in liq_df.columns:
+        liq_ok = [t for t in all_tickers
+                  if t in liq_df.index and liq_df.loc[t, measure] >= prefilter]
+        if len(liq_ok) < 3:
+            liq_ok = (liq_df[measure].nlargest(max(len(liq_df) // 2, 3))
+                      .index.tolist())
+            liq_ok = [t for t in liq_ok if t in all_tickers]
+    else:
+        liq_ok = all_tickers
+
+    # Jump filter
+    if jump_flags:
+        no_jump = [t for t in all_tickers
+                   if not jump_flags.get(t, {}).get("excluded", False)]
+        eligible = [t for t in all_tickers if t in liq_ok and t in no_jump]
+        if len(eligible) < 3:
+            eligible = [t for t in all_tickers if t in liq_ok]
+        if len(eligible) < 3:
+            eligible = all_tickers
+    else:
+        eligible = liq_ok if liq_ok else all_tickers
+
+    l_arr = None
+    if liq_df is not None and measure in liq_df.columns:
+        l_arr = np.array([liq_df.loc[t, measure] if t in liq_df.index else 0.0
+                          for t in eligible])
     return eligible, l_arr
 
 
-def _wal_target(w_ref, l, frac):
+def _wal_target(w_ref: np.ndarray,
+                l: np.ndarray, frac: float) -> tuple[float, float]:
     l_mv  = float(w_ref @ l)
     l_max = float(l.max()) * 0.95
     return l_mv + frac * max(l_max - l_mv, 0.0), l_mv
 
 
-def adaptive_lasso(R_stocks, r_index, liq_df=None,
-                   measure=LIQ_MEASURE, liq_frac=LIQ_TARGET_FRAC,
-                   n_target=N_ASSETS):
+# ── 4d. Adaptive Lasso with vol + jump constraints ────────────────────────────
+
+def adaptive_lasso(R_stocks: pd.DataFrame,
+                   r_index:   pd.Series,
+                   liq_df:    pd.DataFrame | None = None,
+                   measure:   str   = LIQ_MEASURE,
+                   liq_frac:  float = LIQ_TARGET_FRAC,
+                   n_target:  int   = N_ASSETS,
+                   vol_max:   float | None = VOL_MAX_DEFAULT,
+                   jump_flags: dict | None = None
+                   ) -> tuple[pd.Series, float, float, float | None, dict]:
+    """
+    Adaptive Lasso with:
+    • WAL-Amihud liquidity constraint
+    • Annualised volatility ceiling (auto-relaxed if infeasible)
+    • BNS jump pre-filter (worst jump_worst_frac excluded)
+
+    Returns (weights, te_ann, wal_achieved, l_target, metrics_dict)
+    """
+    tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER, jump_flags)
+    if not tickers:
+        return pd.Series(dtype=float), 0.0, float("nan"), None, {}
+
+    R_el = R_stocks[tickers].copy()
+    T, N = R_el.shape
+    X, y = R_el.values, r_index.values
+    Sigma = np.cov(X.T)
+
+    ridge    = Ridge(alpha=1e-3, fit_intercept=False)
+    ridge.fit(X, y)
+    beta_ols = np.abs(ridge.coef_) + 1e-8
+    w_ref    = np.maximum(ridge.coef_, 0)
+    w_ref    = w_ref / w_ref.sum() if w_ref.sum() > 0 else np.ones(N) / N
+
+    # Volatility feasibility
+    eff_vol_max, min_vol_ach = _check_vol_feasibility(X, vol_max)
+
+    # Constraints
+    base_cons = [{"type": "eq", "fun": lambda w: float(w.sum()) - 1.0}]
+    l_tgt = None
+    wal_cons = []
+    if l_arr is not None and liq_frac > 0:
+        l_tgt, _ = _wal_target(w_ref, l_arr, liq_frac)
+        wal_cons  = [{"type": "ineq",
+                      "fun": lambda w, _l=l_arr, _t=l_tgt: float(w @ _l) - _t}]
+    vol_cd   = _vol_constraint_dict(Sigma, eff_vol_max)
+    vol_cons = [vol_cd] if vol_cd else []
+    all_cons = base_cons + wal_cons + vol_cons
+
+    best_w, best_n, best_te = None, 0, np.inf
+    rng = np.random.default_rng(0)
+
+    for alpha_val in np.logspace(-4, 1, 60):
+        apen = alpha_val / beta_ols
+        def obj(w, _a=apen): return float(np.sum((y - X@w)**2)/T + np.sum(_a*np.abs(w)))
+        def jac(w, _a=apen): return -2*X.T@(y - X@w)/T + _a*np.sign(w)
+        for w0 in [np.ones(N)/N, w_ref, rng.dirichlet(np.ones(N))]:
+            res = minimize(obj, w0, jac=jac, method="SLSQP",
+                           bounds=[(0,1)]*N, constraints=all_cons,
+                           options={"ftol":1e-9, "maxiter":800})
+            if not res.success: continue
+            w = res.x.copy(); w[w < 1e-4] = 0.0
+            if w.sum() > 0: w /= w.sum()
+            n_nz = int(np.sum(w > 1e-4))
+            te   = float(np.std(y - X@w) * np.sqrt(252))
+            if not np.isfinite(te): continue
+            if n_nz == n_target and te < best_te:
+                best_te, best_w, best_n = te, w.copy(), n_nz
+            elif best_w is None or abs(n_nz - n_target) < abs(best_n - n_target):
+                best_w, best_n, best_te = w.copy(), n_nz, te
+
+    # Min-variance fallback
+    if best_w is None or not np.isfinite(best_te):
+        top_n  = min(n_target, N)
+        top_idx = np.argsort(np.abs(ridge.coef_))[-top_n:]
+        w0_mv   = np.zeros(N); w0_mv[top_idx] = 1.0/top_n
+        res_mv  = minimize(lambda w: float(w @ Sigma @ w), w0_mv,
+                           jac=lambda w: 2*Sigma@w, method="SLSQP",
+                           bounds=[(0,1)]*N, constraints=all_cons,
+                           options={"ftol":1e-10, "maxiter":2000})
+        if res_mv.success and res_mv.x.sum() > 0:
+            best_w = np.maximum(res_mv.x, 0)
+            best_w[best_w < 1e-4] = 0.0
+            if best_w.sum() > 0: best_w /= best_w.sum()
+        else:
+            best_w = np.zeros(N); best_w[top_idx] = 1.0/top_n
+        best_te = float(np.std(y - X@best_w) * np.sqrt(252))
+
+    result_w = pd.Series(best_w, index=tickers)
+    result_w = result_w[result_w > 1e-4].sort_values(ascending=False)
+
+    wal_ach = float("nan")
+    if liq_df is not None and l_arr is not None:
+        l_dict  = dict(zip(tickers, l_arr))
+        wal_ach = float(sum(result_w.get(t, 0) * l_dict.get(t, 0)
+                            for t in result_w.index))
+    vol_ach = _portfolio_vol(best_w, X)
+
+    metrics = {
+        "vol_ann":               round(vol_ach * 100, 4),
+        "vol_max_requested":     None if vol_max is None else round(vol_max * 100, 2),
+        "vol_max_effective":     None if eff_vol_max is None else round(eff_vol_max * 100, 2),
+        "min_achievable_vol":    round(min_vol_ach * 100, 4),
+        "vol_constraint_active": eff_vol_max is not None,
+        "vol_satisfied":         vol_ach <= (vol_max or np.inf),
+        "n_jumped_excluded":     sum(1 for v in (jump_flags or {}).values() if v.get("excluded")),
+    }
+    return result_w, best_te, wal_ach, l_tgt, metrics
+
+
+# ── 4e. Bayesian MCMC with vol + jump constraints ─────────────────────────────
+
+def bayesian_sparse(R_stocks: pd.DataFrame,
+                    r_index:   pd.Series,
+                    liq_df:    pd.DataFrame | None = None,
+                    measure:   str   = LIQ_MEASURE,
+                    liq_frac:  float = LIQ_TARGET_FRAC,
+                    n_samples: int   = N_MCMC,
+                    burnin:    int   = MCMC_BURNIN,
+                    vol_max:   float | None = VOL_MAX_DEFAULT,
+                    jump_flags: dict | None = None
+                    ) -> tuple[pd.DataFrame, tuple, float, float | None, dict]:
+    """
+    Bayesian sparse MCMC with:
+    • WAL-Amihud liquidity post-projection
+    • Volatility ceiling post-projection
+    • BNS jump pre-filter
+
+    Returns (result_df, (te_mean, te_lo95, te_hi95), wal_achieved, l_target, metrics_dict)
+    """
+    tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER, jump_flags)
+    if not tickers:
+        return (pd.DataFrame(columns=["Weight"]),
+                (0.0, 0.0, 0.0), float("nan"), None, {})
+
+    R_el  = R_stocks[tickers].copy()
+    X, y  = R_el.values, r_index.values
+    T, N  = X.shape
+    Sigma = np.cov(X.T)
+
+    eff_vol_max, min_vol_ach = _check_vol_feasibility(X, vol_max)
+
+    l_tgt = None
+    if l_arr is not None and liq_frac > 0:
+        w_ols = np.linalg.lstsq(X, y, rcond=None)[0]
+        w_pos = np.maximum(w_ols, 0)
+        w_pos = w_pos/w_pos.sum() if w_pos.sum() > 0 else np.ones(N)/N
+        l_tgt, _ = _wal_target(w_pos, l_arr, liq_frac)
+
+    # MCMC calibration (unchanged from original)
+    w_ols  = np.linalg.lstsq(X, y, rcond=None)[0]
+    res_   = y - X@w_ols
+    mad    = np.median(np.abs(res_ - np.median(res_)))
+    sigma2 = max((1.4826*mad)**2, 1e-12)
+    tau_c  = 2e-3; Lambda = 1.0/(2.0*tau_c**2)
+    eps    = 1e-8
+    s_raw  = np.linalg.norm(X, axis=0)/np.sqrt(T)
+    alpha  = np.maximum(s_raw, eps)/(np.maximum(s_raw, eps).mean() + eps)
+
+    A_lip  = X.T@X/sigma2 + 2.0*Lambda*np.ones((N, N))
+    v_l    = np.random.randn(N); v_l /= np.linalg.norm(v_l)
+    for _ in range(40): v_l = A_lip@v_l; v_l /= np.linalg.norm(v_l)
+    Lf   = max(float(v_l@A_lip@v_l), 1e-8)
+    step = 0.9/(2.0*Lf); lam = 1.0/Lf
+
+    w_ref2 = w_ols - (w_ols.sum()-1)/N
+    theta0 = max(N/(np.sum(alpha*np.abs(w_ref2))+eps), 1e-6)
+    theta  = theta0; eta = np.log(theta)
+    theta_lo, theta_hi = theta0/10, theta0*10
+    w = w_ref2.copy(); eta_hist = []
+    for k in range(400):
+        gf   = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
+        wp   = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
+        w    = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
+        rho  = 1.0/(k+51)
+        eta  = np.clip(eta + rho*(N - theta*np.sum(alpha*np.abs(w))),
+                       np.log(theta_lo), np.log(theta_hi))
+        theta = np.exp(eta)
+        if k >= 150: eta_hist.append(eta)
+    if eta_hist:
+        wts = np.arange(1, len(eta_hist)+1, dtype=float)
+        theta = np.exp(np.average(eta_hist, weights=wts))
+
+    w_samples = np.zeros((n_samples, N))
+    for s in range(n_samples + burnin):
+        gf = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
+        wp = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
+        w  = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
+        if s >= burnin: w_samples[s-burnin] = w
+
+    w_map = np.zeros(N); z = np.zeros(N); t_f = 1.0
+    for _ in range(1000):
+        gz  = -(1/sigma2)*(X.T@(y-X@z)) + 2*Lambda*(z.sum()-1)
+        wp  = z - (1/Lf)*gz
+        wn  = np.sign(wp)*np.maximum(np.abs(wp)-(1/Lf)*theta*alpha, 0)
+        tn  = (1+np.sqrt(1+4*t_f**2))/2
+        z   = wn + ((t_f-1)/tn)*(wn-w_map); w_map = wn.copy(); t_f = tn
+
+    post_sds  = np.std(w_samples, axis=0)
+    tau_post  = 2.5*np.median(post_sds)
+    act_probs = (np.abs(w_samples) >= tau_post).mean(axis=0)
+    w_mean    = np.mean(w_samples, axis=0)
+    mask      = (np.abs(w_map) >= tau_post) & (act_probs >= 0.50) & (w_map > 0)
+    support   = np.where(mask)[0]
+
+    if len(support) >= 2:
+        X_S = X[:, support]; N_S = len(support); aS = alpha[support]
+        AS  = X_S.T@X_S/sigma2 + 2*Lambda*np.ones((N_S, N_S))
+        vS  = np.random.randn(N_S); vS /= np.linalg.norm(vS)
+        for _ in range(30): vS = AS@vS; vS /= np.linalg.norm(vS)
+        LfS = max(float(vS@AS@vS), 1e-8)
+        ws = np.ones(N_S)/N_S; zs = ws.copy(); ts = 1.0
+        for _ in range(1500):
+            gs  = -(1/sigma2)*(X_S.T@(y-X_S@zs)) + 2*Lambda*(zs.sum()-1)
+            wps = zs - (1/LfS)*gs
+            wns = np.maximum(wps-(1/LfS)*theta*aS, 0)
+            tns = (1+np.sqrt(1+4*ts**2))/2
+            zs  = wns + ((ts-1)/tns)*(wns-ws); ws = wns.copy(); ts = tns
+        ws = np.maximum(ws-(ws.sum()-1)/N_S, 0)
+        if ws.sum() > 0: ws /= ws.sum()
+        w_final = np.zeros(N); w_final[support] = ws
+    elif len(support) == 1:
+        top5 = np.argsort(w_mean)[-5:]
+        w_final = np.zeros(N); w_final[top5] = 0.2
+    else:
+        pos  = np.where(w_mean > 0, w_mean, 0)
+        top  = np.argsort(pos)[-(min(N_ASSETS, N)):]
+        w_final = np.zeros(N); w_final[top] = pos[top]
+        if w_final.sum() > 0: w_final /= w_final.sum()
+
+    # Post-projection: WAL + volatility jointly
+    cons_proj = [{"type": "eq", "fun": lambda w: float(w.sum()) - 1.0}]
+    if l_arr is not None and l_tgt is not None and liq_frac > 0:
+        cons_proj.append({"type": "ineq",
+                          "fun": lambda w, _l=l_arr, _t=l_tgt: float(w@_l) - _t})
+    vol_cd = _vol_constraint_dict(Sigma, eff_vol_max)
+    if vol_cd:
+        cons_proj.append(vol_cd)
+
+    w_warm = w_final.copy()
+    res_p  = minimize(lambda w: 0.5*float(np.sum((w-w_warm)**2)),
+                      w_warm, jac=lambda w: w-w_warm, method="SLSQP",
+                      bounds=[(0,1)]*N, constraints=cons_proj,
+                      options={"ftol":1e-10, "maxiter":2000})
+    if res_p.success and res_p.x.sum() > 0:
+        w_final = np.maximum(res_p.x, 0)
+        w_final[w_final < 1e-4] = 0.0
+        if w_final.sum() > 0: w_final /= w_final.sum()
+
+    wal_ach = float(w_final @ l_arr) if l_arr is not None else float("nan")
+    vol_ach = _portfolio_vol(w_final, X)
+    te_samp = np.std(y[:, None] - X@w_samples.T, axis=0)*np.sqrt(252)
+
+    result  = pd.DataFrame({"Weight": w_final, "ActP": act_probs, "PostMean": w_mean},
+                            index=tickers)
+    result  = result[result["Weight"] > 1e-6].sort_values("Weight", ascending=False)
+
+    metrics = {
+        "vol_ann":               round(vol_ach * 100, 4),
+        "vol_max_requested":     None if vol_max is None else round(vol_max * 100, 2),
+        "vol_max_effective":     None if eff_vol_max is None else round(eff_vol_max * 100, 2),
+        "min_achievable_vol":    round(min_vol_ach * 100, 4),
+        "vol_constraint_active": eff_vol_max is not None,
+        "vol_satisfied":         vol_ach <= (vol_max or np.inf),
+        "n_jumped_excluded":     sum(1 for v in (jump_flags or {}).values() if v.get("excluded")),
+    }
+    return (result,
+            (float(te_samp.mean()), float(np.percentile(te_samp, 2.5)),
+             float(np.percentile(te_samp, 97.5))),
+            wal_ach, l_tgt, metrics)
     tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER)
     if not tickers:
         return pd.Series(dtype=float), 0.0, float("nan"), None
@@ -1464,145 +1851,13 @@ def adaptive_lasso(R_stocks, r_index, liq_df=None,
     return result, best_te, wal_ach, l_tgt
 
 
-def bayesian_sparse(R_stocks, r_index, liq_df=None,
-                    measure=LIQ_MEASURE, liq_frac=LIQ_TARGET_FRAC,
-                    n_samples=N_MCMC, burnin=MCMC_BURNIN):
-    tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER)
-    if not tickers:
-        return pd.DataFrame(columns=["Weight"]), (0.0, 0.0, 0.0), float("nan"), None
-
-    R_el   = R_stocks[tickers].copy()
-    X, y   = R_el.values, r_index.values
-    T, N   = X.shape
-
-    l_tgt = None
-    if l_arr is not None and liq_frac > 0:
-        w_ols = np.linalg.lstsq(X, y, rcond=None)[0]
-        w_pos = np.maximum(w_ols, 0)
-        w_pos = w_pos/w_pos.sum() if w_pos.sum() > 0 else np.ones(N)/N
-        l_tgt, _ = _wal_target(w_pos, l_arr, liq_frac)
-
-    # MCMC setup
-    w_ols  = np.linalg.lstsq(X, y, rcond=None)[0]
-    res_   = y - X@w_ols
-    mad    = np.median(np.abs(res_ - np.median(res_)))
-    sigma2 = max((1.4826*mad)**2, 1e-12)
-    tau_c  = 2e-3; Lambda = 1.0/(2.0*tau_c**2)
-    eps    = 1e-8
-    s_raw  = np.linalg.norm(X, axis=0)/np.sqrt(T)
-    alpha  = np.maximum(s_raw, eps)/(np.maximum(s_raw, eps).mean() + eps)
-
-    A_lip  = X.T@X/sigma2 + 2.0*Lambda*np.ones((N, N))
-    v_l    = np.random.randn(N); v_l /= np.linalg.norm(v_l)
-    for _ in range(40):
-        v_l = A_lip@v_l; v_l /= np.linalg.norm(v_l)
-    Lf   = max(float(v_l@A_lip@v_l), 1e-8)
-    step = 0.9/(2.0*Lf); lam = 1.0/Lf
-
-    # SAPG calibration
-    w_ref2 = w_ols - (w_ols.sum()-1)/N
-    theta0 = max(N/(np.sum(alpha*np.abs(w_ref2))+eps), 1e-6)
-    theta  = theta0; eta = np.log(theta)
-    theta_lo, theta_hi = theta0/10, theta0*10
-    w = w_ref2.copy()
-    eta_hist = []
-    for k in range(400):
-        gf   = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
-        wp   = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
-        w    = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
-        rho  = 1.0/(k+51)
-        eta  = np.clip(eta + rho*(N - theta*np.sum(alpha*np.abs(w))),
-                       np.log(theta_lo), np.log(theta_hi))
-        theta = np.exp(eta)
-        if k >= 150: eta_hist.append(eta)
-    if eta_hist:
-        wts = np.arange(1, len(eta_hist)+1, dtype=float)
-        theta = np.exp(np.average(eta_hist, weights=wts))
-
-    # Long chain
-    w_samples = np.zeros((n_samples, N))
-    for s in range(n_samples + burnin):
-        gf = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
-        wp = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
-        w  = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
-        if s >= burnin: w_samples[s-burnin] = w
-
-    # MAP via FISTA
-    w_map = np.zeros(N); z = np.zeros(N); t_f = 1.0
-    for _ in range(1000):
-        gz  = -(1/sigma2)*(X.T@(y-X@z)) + 2*Lambda*(z.sum()-1)
-        wp  = z - (1/Lf)*gz
-        wn  = np.sign(wp)*np.maximum(np.abs(wp)-(1/Lf)*theta*alpha, 0)
-        tn  = (1 + np.sqrt(1+4*t_f**2))/2
-        z   = wn + ((t_f-1)/tn)*(wn-w_map); w_map = wn.copy(); t_f = tn
-
-    # UQ gating
-    post_sds  = np.std(w_samples, axis=0)
-    tau_post  = 2.5*np.median(post_sds)
-    act_probs = (np.abs(w_samples) >= tau_post).mean(axis=0)
-    w_mean    = np.mean(w_samples, axis=0)
-    mask      = (np.abs(w_map) >= tau_post) & (act_probs >= 0.50) & (w_map > 0)
-    support   = np.where(mask)[0]
-
-    if len(support) >= 2:
-        X_S = X[:, support]; N_S = len(support); aS = alpha[support]
-        AS  = X_S.T@X_S/sigma2 + 2*Lambda*np.ones((N_S, N_S))
-        vS  = np.random.randn(N_S); vS /= np.linalg.norm(vS)
-        for _ in range(30): vS = AS@vS; vS /= np.linalg.norm(vS)
-        LfS = max(float(vS@AS@vS), 1e-8)
-        ws = np.ones(N_S)/N_S; zs = ws.copy(); ts = 1.0
-        for _ in range(1500):
-            gs  = -(1/sigma2)*(X_S.T@(y-X_S@zs)) + 2*Lambda*(zs.sum()-1)
-            wps = zs - (1/LfS)*gs
-            wns = np.maximum(wps - (1/LfS)*theta*aS, 0)
-            tns = (1+np.sqrt(1+4*ts**2))/2
-            zs  = wns + ((ts-1)/tns)*(wns-ws); ws = wns.copy(); ts = tns
-        ws = np.maximum(ws-(ws.sum()-1)/N_S, 0)
-        if ws.sum() > 0: ws /= ws.sum()
-        w_final = np.zeros(N); w_final[support] = ws
-    elif len(support) == 1:
-        top5 = np.argsort(w_mean)[-5:]
-        w_final = np.zeros(N); w_final[top5] = 0.2
-    else:
-        pos  = np.where(w_mean > 0, w_mean, 0)
-        top  = np.argsort(pos)[-(min(N_ASSETS, N)):]
-        w_final = np.zeros(N); w_final[top] = pos[top]
-        if w_final.sum() > 0: w_final /= w_final.sum()
-
-    # WAL post-projection
-    wal_ach = float("nan")
-    if l_arr is not None and l_tgt is not None and liq_frac > 0:
-        w_warm = w_final.copy()
-        c_proj = [{"type":"eq",   "fun": lambda w: float(w.sum()) - 1.0},
-                  {"type":"ineq", "fun": lambda w, _l=l_arr, _t=l_tgt: float(w@_l) - _t}]
-        res_p  = minimize(lambda w: 0.5*float(np.sum((w-w_warm)**2)),
-                          w_warm, jac=lambda w: w-w_warm, method="SLSQP",
-                          bounds=[(0,1)]*N, constraints=c_proj,
-                          options={"ftol":1e-10, "maxiter":2000})
-        if res_p.success and res_p.x.sum() > 0:
-            w_final = np.maximum(res_p.x, 0)
-            w_final[w_final < 1e-4] = 0.0
-            if w_final.sum() > 0: w_final /= w_final.sum()
-        if l_arr is not None:
-            wal_ach = float(w_final @ l_arr)
-
-    te_samp = np.std(y[:, None] - X@w_samples.T, axis=0)*np.sqrt(252)
-    result  = pd.DataFrame({"Weight": w_final, "ActP": act_probs, "PostMean": w_mean},
-                            index=tickers)
-    result  = result[result["Weight"] > 1e-6].sort_values("Weight", ascending=False)
-    return result, (float(te_samp.mean()), float(np.percentile(te_samp, 2.5)),
-                    float(np.percentile(te_samp, 97.5))), wal_ach, l_tgt
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  ══ 5.  REBALANCING ENGINE  ═════════════════════════════════════════════════
-# ─────────────────────────────────────────────────────────────────────────────
-
 def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
                   liq_frac: float = LIQ_TARGET_FRAC,
                   n_assets: int = N_ASSETS,
-                  status_cb=None) -> dict:
-    """Run Lasso + Bayesian optimisation on the last 252 trading days."""
+                  status_cb=None,
+                  vol_max: float | None = VOL_MAX_DEFAULT,
+                  jump_worst_frac: float = JUMP_WORST_FRAC) -> dict:
+    """Run Lasso + Bayesian optimisation with WAL, vol ceiling, and jump filter."""
 
     stock_cols = [c for c in prices.columns if c != "MASI20"]
     if "MASI20" not in prices.columns:
@@ -1610,12 +1865,10 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
     if len(stock_cols) < 3:
         return {"error": f"Seulement {len(stock_cols)} ticker(s) chargé(s). Minimum 3 requis."}
 
-    # Log-returns
     rets     = np.log(prices / prices.shift(1)).dropna()
     r_stocks = rets[stock_cols].dropna(how="all")
     r_index  = rets["MASI20"].reindex(r_stocks.index).fillna(0)
 
-    # Align
     common   = r_stocks.index.intersection(r_index.dropna().index)
     r_stocks = r_stocks.loc[common].dropna(axis=1, thresh=int(0.6*len(common)))
     r_index  = r_index.loc[common]
@@ -1623,9 +1876,8 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
     if len(r_stocks) < 60:
         return {"error": f"Seulement {len(r_stocks)} jours de données alignées. Minimum 60."}
 
-    # Use last 252 days
-    r_stocks = r_stocks.iloc[-252:]
-    r_index  = r_index.iloc[-252:]
+    r_stocks   = r_stocks.iloc[-252:]
+    r_index    = r_index.iloc[-252:]
     stock_cols = r_stocks.columns.tolist()
 
     vol_tr = volumes.reindex(r_stocks.index).fillna(0) if volumes is not None else None
@@ -1634,35 +1886,56 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
     if status_cb: status_cb("📐 Calcul des scores de liquidité WAL…")
     liq_df = compute_liquidity(prc_tr, vol_tr, r_stocks)
 
-    if status_cb: status_cb("🔵 Adaptive Lasso + WAL en cours…")
-    lasso_w, lasso_te, lasso_wal, lasso_ltgt = adaptive_lasso(
-        r_stocks, r_index, liq_df, LIQ_MEASURE, liq_frac, n_assets)
+    if status_cb: status_cb(f"📉 Détection des sauts BNS (exclusion pire {jump_worst_frac:.0%})…")
+    jump_flags = compute_jump_scores(r_stocks, jump_worst_frac)
+    n_excl = sum(1 for v in jump_flags.values() if v.get("excluded"))
 
-    if status_cb: status_cb("🟣 Bayesian MCMC + WAL en cours…")
-    bayes_df, bayes_te, bayes_wal, bayes_ltgt = bayesian_sparse(
+    if status_cb: status_cb(f"🔵 Adaptive Lasso + WAL + vol ≤ {vol_max*100:.0f}% + {n_excl} sauts exclus…")
+    lasso_w, lasso_te, lasso_wal, lasso_ltgt, lasso_m = adaptive_lasso(
+        r_stocks, r_index, liq_df, LIQ_MEASURE, liq_frac, n_assets,
+        vol_max=vol_max, jump_flags=jump_flags)
+
+    if status_cb: status_cb(f"🟣 Bayesian MCMC + WAL + vol + sauts…")
+    bayes_df, bayes_te, bayes_wal, bayes_ltgt, bayes_m = bayesian_sparse(
         r_stocks, r_index, liq_df, LIQ_MEASURE, liq_frac,
-        n_samples=N_MCMC, burnin=MCMC_BURNIN)
+        n_samples=N_MCMC, burnin=MCMC_BURNIN,
+        vol_max=vol_max, jump_flags=jump_flags)
 
     ts  = datetime.now().strftime("%Y%m%d_%H%M%S")
     res = {
-        "run_date":   date.today().isoformat(),
-        "run_ts":     ts,
-        "n_days":     len(r_stocks),
-        "stock_cols": stock_cols,
-        "liq_frac":   liq_frac,
+        "run_date":        date.today().isoformat(),
+        "run_ts":          ts,
+        "n_days":          len(r_stocks),
+        "stock_cols":      stock_cols,
+        "liq_frac":        liq_frac,
+        "vol_max":         vol_max,
+        "jump_worst_frac": jump_worst_frac,
+        "jump_analysis":   jump_flags,
         "lasso": {
-            "weights":  lasso_w.to_dict(),
-            "te_ann":   round(lasso_te*100, 4),
-            "wal":      round(lasso_wal, 6) if not np.isnan(lasso_wal) else None,
-            "l_target": round(lasso_ltgt, 6) if lasso_ltgt else None,
+            "weights":               lasso_w.to_dict(),
+            "te_ann":                round(lasso_te*100, 4),
+            "wal":                   round(lasso_wal, 6) if not np.isnan(lasso_wal) else None,
+            "l_target":              round(lasso_ltgt, 6) if lasso_ltgt else None,
+            "vol_ann":               lasso_m.get("vol_ann"),
+            "vol_max_requested":     lasso_m.get("vol_max_requested"),
+            "vol_constraint_active": lasso_m.get("vol_constraint_active"),
+            "vol_satisfied":         lasso_m.get("vol_satisfied"),
+            "min_achievable_vol":    lasso_m.get("min_achievable_vol"),
+            "n_jumped_excluded":     lasso_m.get("n_jumped_excluded"),
         },
         "bayes": {
-            "weights":  bayes_df["Weight"].to_dict(),
-            "te_ann":   round(bayes_te[0]*100, 4),
-            "te_lo95":  round(bayes_te[1]*100, 4),
-            "te_hi95":  round(bayes_te[2]*100, 4),
-            "wal":      round(bayes_wal, 6) if not np.isnan(bayes_wal) else None,
-            "l_target": round(bayes_ltgt, 6) if bayes_ltgt else None,
+            "weights":               bayes_df["Weight"].to_dict(),
+            "te_ann":                round(bayes_te[0]*100, 4),
+            "te_lo95":               round(bayes_te[1]*100, 4),
+            "te_hi95":               round(bayes_te[2]*100, 4),
+            "wal":                   round(bayes_wal, 6) if not np.isnan(bayes_wal) else None,
+            "l_target":              round(bayes_ltgt, 6) if bayes_ltgt else None,
+            "vol_ann":               bayes_m.get("vol_ann"),
+            "vol_max_requested":     bayes_m.get("vol_max_requested"),
+            "vol_constraint_active": bayes_m.get("vol_constraint_active"),
+            "vol_satisfied":         bayes_m.get("vol_satisfied"),
+            "min_achievable_vol":    bayes_m.get("min_achievable_vol"),
+            "n_jumped_excluded":     bayes_m.get("n_jumped_excluded"),
         },
         "liquidity": liq_df.to_dict() if liq_df is not None else {},
     }
@@ -2864,12 +3137,26 @@ def page_rebalance(prices, volumes):
         return
 
     with st.expander("⚙️ Paramètres d'optimisation", expanded=True):
-        p1, p2, p3, p4 = st.columns(4)
-        liq_frac = p1.slider("Fraction WAL", 0.0, 1.0, LIQ_TARGET_FRAC, 0.05,
-                              help="0=sans contrainte, 1=max liquidité")
-        n_assets = p2.number_input("N actifs cibles", 3, 20, N_ASSETS)
-        liq_meas = p3.selectbox("Mesure liquidité", ["Amihud","AveVol","CVVol"])
-        window   = p4.number_input("Fenêtre (jours)", 60, 756, 252)
+        row1 = st.columns(4)
+        liq_frac = row1[0].slider("Fraction WAL", 0.0, 1.0, LIQ_TARGET_FRAC, 0.05,
+                              help="0 = sans contrainte liquidité, 1 = max liquidité")
+        n_assets = row1[1].number_input("N actifs cibles", 3, 20, N_ASSETS)
+        liq_meas = row1[2].selectbox("Mesure liquidité", ["Amihud","AveVol","CVVol"])
+        window   = row1[3].number_input("Fenêtre (jours)", 60, 756, 252)
+
+        row2 = st.columns(2)
+        vol_max_pct = row2[0].slider(
+            "Volatilité max (% ann.)", 5, 50, int(VOL_MAX_DEFAULT*100), 1,
+            help="Plafond de volatilité annualisée du portefeuille. "
+                 "Si infaisable, la contrainte est automatiquement relâchée."
+        )
+        jump_frac = row2[1].slider(
+            "Exclusion sauts BNS (%)", 0, 50, int(JUMP_WORST_FRAC*100), 5,
+            help="Exclure les X% de stocks les plus 'sautants' selon le score BNS "
+                 "(Barndorff-Nielsen & Shephard). 0 = pas d'exclusion."
+        )
+        vol_max_val  = vol_max_pct / 100.0
+        jump_frac_val = jump_frac / 100.0
 
     run_btn = st.button("🔄 Lancer le rééquilibrage maintenant",
                         type="primary", use_container_width=True)
@@ -2878,7 +3165,9 @@ def page_rebalance(prices, volumes):
         status_box = st.empty()
         def _cb(msg): status_box.info(msg)
         with st.spinner("Optimisation en cours…"):
-            result = run_rebalance(prices, volumes, liq_frac, int(n_assets), _cb)
+            result = run_rebalance(prices, volumes, liq_frac, int(n_assets), _cb,
+                                   vol_max=vol_max_val,
+                                   jump_worst_frac=jump_frac_val)
         status_box.empty()
 
         if "error" in result:
@@ -2887,15 +3176,45 @@ def page_rebalance(prices, volumes):
 
         st.success(f"✅ Rééquilibrage terminé — {result['run_ts']} | {result['n_days']} jours")
 
+        # Jump analysis summary
+        jf = result.get("jump_analysis", {})
+        if jf:
+            excl = [t for t,v in jf.items() if v.get("excluded")]
+            kept = [t for t,v in jf.items() if not v.get("excluded")]
+            with st.expander(f"📉 Analyse des sauts BNS — {len(excl)} exclus / {len(kept)} retenus"):
+                jdf = pd.DataFrame([
+                    {"Ticker": t, "Score BNS": round(v["bns_score"],5),
+                     "Rang": v["rank"], "Exclus": "❌" if v["excluded"] else "✅",
+                     "N obs": v["n_obs"]}
+                    for t,v in sorted(jf.items(), key=lambda x: x[1]["rank"])
+                ])
+                st.dataframe(jdf.style.map(
+                    lambda x: "color:#ff4b4b" if x == "❌" else "color:#4CAF50",
+                    subset=["Exclus"]
+                ), hide_index=True, use_container_width=True)
+
         c1, c2 = st.columns(2)
-        for col, key, label in [(c1,"lasso","Adaptive Lasso + WAL"),
-                                 (c2,"bayes","Bayesian MCMC + WAL")]:
+        for col, key, label in [(c1,"lasso","Adaptive Lasso + WAL + Vol + Sauts"),
+                                 (c2,"bayes","Bayesian MCMC + WAL + Vol + Sauts")]:
             with col:
                 r = result[key]
                 st.markdown(f"**{label}**")
-                m1,m2 = st.columns(2)
+                m1,m2,m3,m4 = st.columns(4)
                 m1.metric("TE annualisé", f"{r['te_ann']:.3f}%")
-                m2.metric("WAL atteint", f"{r.get('wal') or '—'}")
+                m2.metric("Vol réalisée", f"{r.get('vol_ann','—')}" +
+                          ("%" if r.get('vol_ann') else ""))
+                vol_status = ("✅" if r.get("vol_satisfied") else
+                              ("⚠️ relâché" if not r.get("vol_constraint_active") else "❌"))
+                m3.metric("Vol contrainte", vol_status)
+                m4.metric("WAL atteint", f"{r.get('wal') or '—'}")
+
+                if r.get("min_achievable_vol") is not None:
+                    st.caption(
+                        f"Vol min faisable: **{r['min_achievable_vol']:.2f}%** | "
+                        f"Vol plafond: {r.get('vol_max_requested','—')}% | "
+                        f"Sauts exclus: {r.get('n_jumped_excluded', 0)}"
+                    )
+
                 df_w = pd.DataFrame([
                     {"Ticker":t, "Poids(%)":round(v*100,2)}
                     for t,v in sorted(r["weights"].items(), key=lambda x:-x[1])
@@ -3418,53 +3737,60 @@ def page_portfolio_tracking(prices, meta):
                 snaps = pf.get("snapshots", [])
                 if len(snaps) >= 2:
                     df_snaps = pd.DataFrame(snaps)
-                    df_snaps["date"] = pd.to_datetime(df_snaps["date"])
-                    df_snaps = df_snaps.sort_values("date")
+                    df_snaps["date"] = pd.to_datetime(df_snaps["date"], errors="coerce")
+                    df_snaps = df_snaps.sort_values("date").reset_index(drop=True)
+
+                    # Fix: when all snapshots on same calendar day, use snapshot # as x-axis
+                    # (avoids the midnight-spike graph the user saw)
+                    unique_dates = df_snaps["date"].dt.date.nunique()
+                    if unique_dates <= 1:
+                        x_axis  = list(range(len(df_snaps)))
+                        x_label = "Snapshot #"
+                    else:
+                        x_axis  = df_snaps["date"].dt.strftime("%d/%m %H:%M").tolist()
+                        x_label = "Date / Heure"
 
                     fig_perf = go.Figure()
                     fig_perf.add_scatter(
-                        x=df_snaps["date"], y=df_snaps["pnl_pct"],
+                        x=x_axis, y=df_snaps["pnl_pct"].fillna(0),
                         name="Portefeuille (%)", mode="lines+markers",
                         line=dict(color="#C8A951", width=2),
-                        fill="tozeroy",
-                        fillcolor="rgba(200,169,81,0.1)"
+                        fill="tozeroy", fillcolor="rgba(200,169,81,0.1)"
                     )
                     if "masi20_ret" in df_snaps.columns:
                         fig_perf.add_scatter(
-                            x=df_snaps["date"], y=df_snaps["masi20_ret"],
+                            x=x_axis, y=df_snaps["masi20_ret"].fillna(0),
                             name="MASI20 (%)", mode="lines+markers",
                             line=dict(color="#2196F3", width=2, dash="dot")
                         )
                     fig_perf.add_hline(y=0, line_dash="dash", line_color="#666")
                     fig_perf.update_layout(
-                        template="plotly_dark", height=320,
-                        yaxis_title="Rendement (%)",
-                        legend=dict(orientation="h", y=-0.25),
-                        margin=dict(t=10, b=40)
+                        template="plotly_dark", height=300,
+                        yaxis_title="Rendement (%)", xaxis_title=x_label,
+                        legend=dict(orientation="h", y=-0.35),
+                        margin=dict(t=10, b=50)
                     )
                     st.plotly_chart(fig_perf, use_container_width=True)
 
-                    # NAV chart
                     fig_nav = go.Figure()
                     fig_nav.add_scatter(
-                        x=df_snaps["date"], y=df_snaps["nav"],
-                        name="NAV (MAD)", mode="lines",
+                        x=x_axis, y=df_snaps["nav"],
+                        name="NAV (MAD)", mode="lines+markers",
                         line=dict(color="#4CAF50", width=2),
                         fill="tozeroy", fillcolor="rgba(76,175,80,0.08)"
                     )
                     fig_nav.add_hline(
-                        y=pf["initial_nav"], line_dash="dot",
-                        line_color="#aaa",
+                        y=pf["initial_nav"], line_dash="dot", line_color="#aaa",
                         annotation_text=f"NAV initiale {pf['initial_nav']:,.0f}",
                         annotation_position="right"
                     )
                     fig_nav.update_layout(
-                        template="plotly_dark", height=220,
-                        yaxis_title="MAD", margin=dict(t=5, b=10)
+                        template="plotly_dark", height=200,
+                        yaxis_title="MAD", xaxis_title=x_label,
+                        margin=dict(t=5, b=35)
                     )
                     st.plotly_chart(fig_nav, use_container_width=True)
 
-                    # Snapshot table — use checkbox instead of nested expander
                     if st.checkbox("📋 Afficher l'historique des snapshots",
                                    key=f"show_snaps_{idx}"):
                         df_show = df_snaps[
@@ -3472,7 +3798,7 @@ def page_portfolio_tracking(prices, meta):
                                           "masi20_val","masi20_ret","fees","event"]
                              if c in df_snaps.columns]
                         ].copy()
-                        df_show["date"] = df_show["date"].dt.strftime("%d/%m/%Y")
+                        df_show["date"] = df_show["date"].dt.strftime("%d/%m/%Y %H:%M")
                         st.dataframe(df_show.style.format({
                             "nav":        "{:,.0f}",
                             "pnl_mad":    "{:+,.0f}",
@@ -3481,24 +3807,26 @@ def page_portfolio_tracking(prices, meta):
                             "fees":       "{:,.0f}",
                         }), hide_index=True, use_container_width=True)
                 else:
-                    st.info("Prenez un snapshot aujourd'hui pour commencer le suivi.")
+                    st.info("Prenez au moins 2 snapshots pour voir le graphique.")
 
-                # Snapshot button
-                if st.button(f"📸 Prendre un snapshot maintenant",
-                              key=f"snap_{idx}"):
+                # Snapshot button — store full datetime so x-axis is meaningful
+                if st.button("📸 Prendre un snapshot maintenant", key=f"snap_{idx}"):
                     snap = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
-                    snap["fees"] = 0.0
+                    snap["fees"]  = 0.0
                     snap["event"] = "snapshot"
+                    snap["date"]  = datetime.now().isoformat()  # full timestamp
                     pf["snapshots"].append(snap)
                     _save_portfolios(portfolios)
                     masi_str = f"{snap['masi20_ret']:+.2f}%" \
                                if snap.get("masi20_ret") is not None else "—"
                     st.success(
-                        f"✅ Snapshot: NAV={snap['nav']:,.0f} MAD · "
+                        f"✅ Snapshot #{len(pf['snapshots'])}: "
+                        f"NAV={snap['nav']:,.0f} MAD · "
                         f"P&L={snap['pnl_pct']:+.2f}% · "
                         f"vs MASI20={masi_str}"
                     )
                     st.rerun()
+
 
             # ── TAB: Current positions ────────────────────────────────────
             with pt2:
@@ -4486,13 +4814,26 @@ def page_pricer(prices, meta):
 
     # ── Session status ────────────────────────────────────────────────────────
     sess = bvc_session_status()
-    mode_label = "**Prix LIVE** (session ouverte 09:30–15:30)" if sess["is_live"] \
-                 else "**Clôtures précédentes** (marché fermé)"
+    mode_label = "**Prix LIVE**" if sess["is_live"] else "**Clôtures**"
     if sess["is_live"]:
         st.success(f"🟢 {sess['message']}  |  {mode_label}")
     else:
         st.warning(f"🔴 {sess['message']}  |  {mode_label}")
 
+    # ── Refresh button — updates prices + MASI20 from live_data or Excel ─────
+    col_refresh, col_info = st.columns([1, 3])
+    with col_refresh:
+        if st.button("🔄 Actualiser prix & MASI20",
+                     use_container_width=True, key="pf_refresh_prices"):
+            st.cache_data.clear()
+            st.session_state.pop("masi20_live", None)
+            st.rerun()
+    with col_info:
+        st.caption(
+            "Recharge les prix des 20 actions et la valeur MASI20 depuis "
+            "`live_data/` (si session ouverte) ou les derniers fichiers Excel. "
+            "Utilisez ce bouton avant de prendre un snapshot."
+        )
     st.divider()
 
     # ── Load best available prices (live or close, session-aware) ─────────────
