@@ -200,6 +200,29 @@ ALL_COLS   = [COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
 FEES = dict(intermediation=0.002, sbvc=0.001, tva=0.0003,
             one_way=0.0033, round_trip=0.0066)
 
+class _NpEncoder(json.JSONEncoder):
+    """JSON encoder that handles numpy types produced by the optimisers."""
+    def default(self, obj):
+        if isinstance(obj, np.integer):  return int(obj)
+        if isinstance(obj, np.floating): return float(obj)
+        if isinstance(obj, np.bool_):    return bool(obj)
+        if isinstance(obj, np.ndarray):  return obj.tolist()
+        return super().default(obj)
+
+
+def _np_safe(obj):
+    """Recursively convert numpy scalars/arrays in a dict/list to Python natives."""
+    if isinstance(obj, dict):
+        return {k: _np_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_np_safe(v) for v in obj]
+    if isinstance(obj, np.integer):  return int(obj)
+    if isinstance(obj, np.floating): return float(obj)
+    if isinstance(obj, np.bool_):    return bool(obj)
+    if isinstance(obj, np.ndarray):  return obj.tolist()
+    return obj
+
+
 LIQ_MEASURE     = "Amihud"
 LIQ_TARGET_FRAC = 0.50
 LIQ_PREFILTER   = 0.05
@@ -1939,9 +1962,10 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
         },
         "liquidity": liq_df.to_dict() if liq_df is not None else {},
     }
-    (RESULTS_DIR / f"rebalance_{ts}.json").write_text(json.dumps(res, indent=2))
-    (RESULTS_DIR / "latest.json").write_text(json.dumps(res, indent=2))
-    return res
+    res_safe = _np_safe(res)
+    (RESULTS_DIR / f"rebalance_{ts}.json").write_text(json.dumps(res_safe, indent=2))
+    (RESULTS_DIR / "latest.json").write_text(json.dumps(res_safe, indent=2))
+    return res_safe
 
 
 def load_latest() -> dict | None:
@@ -2412,6 +2436,22 @@ def page_scraper(meta):
                 fut = scrape_futures_selenium()
             _log_futures(fut)
             st.session_state["last_futures"] = fut
+
+            # ── Extract MASI20 spot and push to session_state ───────────
+            # This makes it available to the pricer, hedge calc, and portfolio tracker
+            try:
+                _, _m20df = _build_futures_tables(fut)
+                if len(_m20df) > 0:
+                    _val_raw = _m20df["Valeur"].iloc[0]
+                    if _val_raw and _val_raw != "—":
+                        _val = float(str(_val_raw).replace(" ","").replace(",","."))
+                        if 500 < _val < 5000:
+                            st.session_state["masi20_live"] = _val
+                            # Clear data cache so all pages see the new MASI20 value
+                            st.cache_data.clear()
+            except Exception:
+                pass
+
             if fut.get("error") and not fut.get("raw_rows"):
                 st.error(f"❌ {fut['error']}")
 
@@ -2717,16 +2757,22 @@ def _get_live_prices(tickers: list[str], sess: dict) -> dict[str, float]:
 
 def _get_live_masi20(sess: dict, prices_df) -> float | None:
     """
-    Return the best MASI20 spot:
-      1. Live: st.session_state["masi20_live"] (set by tab3 live scrape)
-      2. Latest futures_selenium/manual JSON (already scraped by BVC scraper)
-      3. prices_df MASI20 column last row (Excel)
+    Return best MASI20 spot value, in priority order:
+      1. st.session_state["masi20_live"]  — set after futures scrape button
+      2. Latest futures JSON (scraped via tab2)
+      3. prices_df["MASI20"] last non-null row (from MASI20.xlsx via load_all_data)
     """
-    # 1. Live value memorised from tab3 scrape
+    # 1. Session state (set when futures scraper runs or refresh button clicked)
     live_val = st.session_state.get("masi20_live")
-    if live_val and float(live_val) > 0:
-        return float(live_val)
-    # 1. Try scraped futures JSON for MASI20 Valeur
+    if live_val:
+        try:
+            v = float(live_val)
+            if 500 < v < 5000:
+                return v
+        except Exception:
+            pass
+
+    # 2. Futures JSON
     for fname in ["futures_selenium.json", "futures_manual.json"]:
         lf = LOG_DIR / fname
         if not lf.exists():
@@ -2736,33 +2782,35 @@ def _get_live_masi20(sess: dict, prices_df) -> float | None:
             if not entries:
                 continue
             last = entries[-1]
-            # Try the structured masi20 row via _build_futures_tables
             _, masi_df = _build_futures_tables(last)
-            val_str = masi_df["Valeur"].iloc[0] if len(masi_df) else "—"
-            if val_str and val_str != "—":
-                v = float(str(val_str).replace(" ", "").replace(",", "."))
-                if 500 < v < 5000:
-                    return v
-            # Flat rows fallback
+            if len(masi_df) > 0:
+                val_str = masi_df["Valeur"].iloc[0]
+                if val_str and val_str != "—":
+                    v = float(str(val_str).replace(" ", "").replace(",", "."))
+                    if 500 < v < 5000:
+                        return v
+            # flat rows fallback
             rows = last.get("rows", last.get("raw_rows", {}))
-            for k, v in rows.items():
-                if ("valeur" in k.lower() or "masi" in k.lower()) and "future" not in k.lower():
+            for k, v_str in rows.items():
+                if ("valeur" in k.lower() or "masi" in k.lower()) \
+                        and "future" not in k.lower():
                     try:
-                        num = float(str(v).replace(" ", "").replace(",", "."))
-                        if 500 < num < 5000:
-                            return num
+                        v = float(str(v_str).replace(" ", "").replace(",", "."))
+                        if 500 < v < 5000:
+                            return v
                     except Exception:
                         pass
         except Exception:
             pass
 
-    # 2. Fall back to Excel/loaded prices
+    # 3. Loaded prices DataFrame (MASI20.xlsx last row)
     if prices_df is not None and "MASI20" in prices_df.columns:
         s = prices_df["MASI20"].dropna()
         if len(s) > 0:
-            return float(s.iloc[-1])
+            v = float(s.iloc[-1])
+            if 500 < v < 5000:
+                return v
 
-    return None
 
 
 def _get_market_futures_prices() -> dict[str, float]:
@@ -3526,11 +3574,7 @@ def page_portfolio_tracking(prices, meta):
             if len(s) > 0:
                 current_prices[t] = float(s.iloc[-1])
 
-    masi20_now = st.session_state.get("masi20_live")
-    if not masi20_now and prices is not None and "MASI20" in prices.columns:
-        s = prices["MASI20"].dropna()
-        if len(s) > 0:
-            masi20_now = float(s.iloc[-1])
+    masi20_now = _get_live_masi20(bvc_session_status(), prices)
 
     st.divider()
 
