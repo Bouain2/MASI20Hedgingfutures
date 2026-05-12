@@ -734,12 +734,7 @@ def scrape_masi20_index() -> dict:
         from selenium.webdriver.support import expected_conditions as EC
         # ChromeDriverManager replaced by _get_chrome_service()
 
-        opts = Options()
-        for arg in ["--headless=new","--no-sandbox","--disable-dev-shm-usage",
-                    "--disable-gpu","--window-size=1920,1080"]:
-            opts.add_argument(arg)
-        opts.add_argument(f"user-agent={UA}")
-
+        opts = _get_chrome_opts(headless=True)
         driver = webdriver.Chrome(
             service=_get_chrome_service(), options=opts)
         driver.get(MASI20_INDEX_URL)
@@ -1050,18 +1045,12 @@ def scrape_futures_selenium() -> dict:
         from selenium.webdriver.common.by import By
         # ChromeDriverManager replaced by _get_chrome_service()
 
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--window-size=1920,1080")
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        opts.add_argument(
-            "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        )
+        opts = _get_chrome_opts(headless=True)
+        # Remove experimental options not supported on all Chrome versions
+        try:
+            opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+        except Exception:
+            pass
 
         service = _get_chrome_service()
         driver  = webdriver.Chrome(service=service, options=opts)
@@ -2187,7 +2176,7 @@ def page_scraper(meta):
                     return ""
             if "Var. %" in fut_df.columns:
                 st.dataframe(
-                    fut_df.style.applymap(_style_var, subset=["Var. %"]),
+                    fut_df.style.map(_style_var, subset=["Var. %"]),
                     hide_index=True, use_container_width=True
                 )
             else:
@@ -2207,7 +2196,7 @@ def page_scraper(meta):
                     except Exception:
                         return ""
                 st.dataframe(
-                    m20_df.style.applymap(_style_var_pct, subset=["Variation (%)"]),
+                    m20_df.style.map(_style_var_pct, subset=["Variation (%)"]),
                     hide_index=True, use_container_width=True
                 )
             else:
@@ -2814,7 +2803,7 @@ def _show_futures_history():
     # ── Table 1: MASI20 FUTURES CONTRACTS ────────────────────────────
     st.markdown("#### 📈 Contrats MASI20 Futures")
     st.dataframe(
-        futures_df.style.applymap(
+        futures_df.style.map(
             lambda v: "color: #ff4b4b" if isinstance(v, str) and v.startswith("-")
                  else ("color: #4CAF50" if isinstance(v, str) and v.startswith("+") else ""),
             subset=["Var. %"] if "Var. %" in futures_df.columns else []
@@ -3908,17 +3897,7 @@ def scrape_bkam_rates_selenium() -> dict:
         # ChromeDriverManager replaced by _get_chrome_service()
         from bs4 import BeautifulSoup
 
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--window-size=1920,1080")
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        opts.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                          "AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36")
-
+        opts   = _get_chrome_opts(headless=True)
         service = _get_chrome_service()
         driver  = webdriver.Chrome(service=service, options=opts)
         driver.execute_script(
@@ -4802,7 +4781,7 @@ def page_pricer(prices, meta):
             return "color: #ff4b4b" if val < 0 else "color: #4CAF50" if val > 0 else ""
 
         st.dataframe(
-            df_comp.style.applymap(
+            df_comp.style.map(
                 _color_base,
                 subset=["Base (pts)", "Base (%)"]
                 if "Base (pts)" in df_comp.columns else []
