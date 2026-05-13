@@ -2029,9 +2029,35 @@ def page_dashboard(prices, volumes, meta):
     st.title("📊 MASI20 Hedge Platform — Tableau de Bord")
     latest = load_latest()
 
-    # KPIs
+    # ── Live MASI20 — always use the freshest available value ─────────────────
+    sess        = bvc_session_status()
+    masi_live   = _get_live_masi20(sess, prices)   # futures JSON > session_state > Excel
+
+    # Auto-refresh every 5 min during live session (keeps MASI20 current)
+    if sess["is_live"]:
+        st.markdown(
+            '<meta http-equiv="refresh" content="300">',
+            unsafe_allow_html=True,
+        )
+        st.success(f"🟢 {sess['message']}  |  Actualisation auto toutes les 5 min")
+    else:
+        st.warning(f"🔴 {sess['message']}")
+
+    # ── KPIs — row 1 ─────────────────────────────────────────────────────────
     k1, k2, k3, k4 = st.columns(4)
-    if prices is not None and "MASI20" in prices.columns:
+
+    # MASI20: prefer live value; use Excel only as fallback
+    if masi_live:
+        masi_excel = None
+        if prices is not None and "MASI20" in prices.columns:
+            s = prices["MASI20"].dropna()
+            if len(s) >= 2:
+                masi_excel = float(s.iloc[-1])
+        prev_close = masi_excel if masi_excel else masi_live
+        chg = (masi_live / prev_close - 1) * 100 if prev_close else 0.0
+        k1.metric("MASI20 (live)" if sess["is_live"] else "MASI20 (dernier)",
+                  f"{masi_live:,.2f}", f"{chg:+.2f}%", delta_color="normal")
+    elif prices is not None and "MASI20" in prices.columns:
         masi = prices["MASI20"].dropna()
         if len(masi) >= 2:
             chg = (masi.iloc[-1]/masi.iloc[-2]-1)*100
@@ -2045,21 +2071,68 @@ def page_dashboard(prices, volumes, meta):
 
     if latest:
         k3.metric("Lasso TE (ann.)", f"{latest['lasso']['te_ann']:.3f}%",
-                  f"{latest['lasso'].get('n_days', '?')} jours de données")
+                  f"{latest.get('n_days', latest['lasso'].get('n_days','?'))} jours")
+        te_lo = latest['bayes'].get('te_lo95', 0)
+        te_hi = latest['bayes'].get('te_hi95', 0)
         k4.metric("Bayes TE (ann.)", f"{latest['bayes']['te_ann']:.3f}%",
-                  f"IC 95%: [{latest['bayes'].get('te_lo95'):.3f}–{latest['bayes'].get('te_hi95'):.3f}%]")
+                  f"IC 95%: [{te_lo:.3f}–{te_hi:.3f}%]")
     else:
         k3.metric("Lasso TE", "—", "Lancez le rééquilibrage")
         k4.metric("Bayes TE", "—")
 
+    # ── Beta metrics (Lasso β and Bayes β vs MASI20) ─────────────────────────
+    if latest and prices is not None and "MASI20" in prices.columns:
+        rets      = np.log(prices / prices.shift(1)).dropna()
+        r_masi    = rets["MASI20"].dropna()
+        var_masi  = float(r_masi.var())
+
+        def _portfolio_beta(weights: dict) -> float | None:
+            if not weights or var_masi <= 0:
+                return None
+            w_series = pd.Series(weights)
+            tickers  = [t for t in w_series.index if t in rets.columns]
+            if not tickers:
+                return None
+            r_pf = rets[tickers].dot(w_series[tickers] / w_series[tickers].sum())
+            common = r_pf.index.intersection(r_masi.index)
+            if len(common) < 20:
+                return None
+            cov = float(r_pf.loc[common].cov(r_masi.loc[common]))
+            return round(cov / var_masi, 4)
+
+        beta_lasso = _portfolio_beta(latest["lasso"]["weights"])
+        beta_bayes = _portfolio_beta(latest["bayes"]["weights"])
+
+        b1, b2, b3, b4 = st.columns(4)
+        if beta_lasso is not None:
+            b1.metric("β Lasso / MASI20", f"{beta_lasso:.4f}",
+                      help="Sensibilité du portefeuille Lasso aux mouvements du MASI20. "
+                           "β=1 → réplique parfaitement, β<1 → moins volatile.")
+        if beta_bayes is not None:
+            b2.metric("β Bayes / MASI20", f"{beta_bayes:.4f}",
+                      help="Sensibilité du portefeuille Bayes aux mouvements du MASI20.")
+        if beta_lasso is not None and beta_bayes is not None:
+            b3.metric("Vol Lasso (ann.)",
+                      f"{latest['lasso'].get('vol_ann','—')}%"
+                      if latest['lasso'].get('vol_ann') else "—")
+            b4.metric("Vol Bayes (ann.)",
+                      f"{latest['bayes'].get('vol_ann','—')}%"
+                      if latest['bayes'].get('vol_ann') else "—")
+
     st.divider()
 
-    # Price chart
+    # ── Price chart ───────────────────────────────────────────────────────────
     if prices is not None and "MASI20" in prices.columns:
         st.subheader("Évolution MASI20 & constituants")
         fig = go.Figure()
         masi = prices["MASI20"].dropna()
-        fig.add_trace(go.Scatter(x=masi.index, y=masi/masi.iloc[0]*100,
+
+        # Add live MASI20 point if it differs from last Excel value
+        masi_plot = masi.copy()
+        if masi_live and abs(masi_live - float(masi.iloc[-1])) > 0.01:
+            masi_plot.loc[pd.Timestamp.now()] = masi_live
+
+        fig.add_trace(go.Scatter(x=masi_plot.index, y=masi_plot/masi_plot.iloc[0]*100,
                                  name="MASI20", line=dict(color=GOLD, width=2.5)))
         stock_cols = [c for c in prices.columns if c != "MASI20"]
         lasso_tks  = list(latest["lasso"]["weights"].keys()) if latest else stock_cols[:5]
@@ -2076,15 +2149,21 @@ def page_dashboard(prices, volumes, meta):
                           margin=dict(t=10, b=60))
         st.plotly_chart(fig, use_container_width=True)
 
-    # Weights
+    # ── Weights ───────────────────────────────────────────────────────────────
     if latest:
         st.subheader("⚖️ Poids du portefeuille de couverture")
         c1, c2 = st.columns(2)
-        for col, method, key in [(c1,"Adaptive Lasso + WAL","lasso"),
-                                  (c2,"Bayesian MCMC + WAL","bayes")]:
+        for col, method, key in [(c1,"Adaptive Lasso","lasso"),
+                                  (c2,"Bayesian MCMC","bayes")]:
             with col:
-                st.markdown(f"**{method}**  TE = `{latest[key]['te_ann']:.3f}%`")
-                wdict = latest[key]["weights"]
+                r = latest[key]
+                beta_val = beta_lasso if key == "lasso" else beta_bayes \
+                           if latest and prices is not None and "MASI20" in prices.columns else None
+                st.markdown(
+                    f"**{method}**  TE=`{r['te_ann']:.3f}%`"
+                    + (f"  β=`{beta_val:.4f}`" if beta_val is not None else "")
+                )
+                wdict = r["weights"]
                 df_w  = pd.DataFrame([
                     {"Ticker": t, "Société": TICKER_NAMES.get(t,t), "Poids (%)": round(v*100,2)}
                     for t,v in sorted(wdict.items(), key=lambda x:-x[1])
@@ -2097,7 +2176,7 @@ def page_dashboard(prices, volumes, meta):
                                         showlegend=True, margin=dict(t=5,b=5,l=5,r=5))
                     st.plotly_chart(fig_p, use_container_width=True)
 
-    # Data status
+    # ── Data status ───────────────────────────────────────────────────────────
     st.divider()
     st.subheader("📁 Statut des fichiers de données")
     rows_status = []
@@ -2147,21 +2226,13 @@ def page_scraper(meta):
         # ── Ticker selection — always visible, with "All" shortcut ──
         col_top1, col_top2 = st.columns([4, 1])
         with col_top1:
-            # Select-all toggle
-            select_all = st.toggle("☑️ Tous les tickers (20)", value=False, key="sel_all_toggle")
-            if select_all:
-                default_sel = TICKERS[:]
-            else:
-                default_sel = st.session_state.get("prev_sel", TICKERS[:3])
-
             ticker_sel = st.multiselect(
                 "Tickers à scraper",
                 options=TICKERS,
-                default=default_sel,
+                default=TICKERS,
                 format_func=lambda t: f"{t} — {TICKER_NAMES.get(t, t)}",
                 key="ticker_multisel",
             )
-            st.session_state["prev_sel"] = ticker_sel
 
         with col_top2:
             # Before market opens (< 09:30), the data on BVC is still yesterday's close
@@ -3247,25 +3318,44 @@ def page_rebalance(prices, volumes):
             with col:
                 r = result[key]
                 st.markdown(f"**{label}**")
-                m1,m2,m3,m4 = st.columns(4)
-                m1.metric("TE annualisé", f"{r['te_ann']:.3f}%")
-                m2.metric("Vol réalisée", f"{r.get('vol_ann','—')}" +
-                          ("%" if r.get('vol_ann') else ""))
-                vol_status = ("✅" if r.get("vol_satisfied") else
-                              ("⚠️ relâché" if not r.get("vol_constraint_active") else "❌"))
-                m3.metric("Vol contrainte", vol_status)
-                m4.metric("WAL atteint", f"{r.get('wal') or '—'}")
 
-                if r.get("min_achievable_vol") is not None:
-                    st.caption(
-                        f"Vol min faisable: **{r['min_achievable_vol']:.2f}%** | "
-                        f"Vol plafond: {r.get('vol_max_requested','—')}% | "
-                        f"Sauts exclus: {r.get('n_jumped_excluded', 0)}"
-                    )
+                # Row 1: TE and Vol
+                m1, m2 = st.columns(2)
+                m1.metric("TE annualisé", f"{r['te_ann']:.3f}%")
+                vol_val = r.get("vol_ann")
+                m2.metric("Volatilité réalisée",
+                          f"{vol_val:.3f}%" if vol_val is not None else "—")
+
+                # Row 2: Vol constraint status and WAL
+                m3, m4 = st.columns(2)
+                vol_sat  = r.get("vol_satisfied")
+                vol_act  = r.get("vol_constraint_active")
+                if vol_sat is True:
+                    vol_label = "✅ Respectée"
+                elif vol_act is False:
+                    vol_label = "⚠️ Relâchée"
+                else:
+                    vol_label = "❌ Dépassée"
+                m3.metric("Contrainte Vol", vol_label)
+                wal_v = r.get("wal")
+                m4.metric("WAL atteint",
+                          f"{wal_v:.4f}" if wal_v is not None else "—")
+
+                # Summary caption
+                min_vol = r.get("min_achievable_vol")
+                vol_req = r.get("vol_max_requested")
+                n_jump  = r.get("n_jumped_excluded", 0)
+                st.caption(
+                    f"Vol min faisable: **{min_vol:.3f}%**  |  "
+                    f"Vol plafond: **{vol_req:.1f}%**  |  "
+                    f"Sauts exclus: **{n_jump}**"
+                    if min_vol is not None and vol_req is not None
+                    else f"Sauts exclus: {n_jump}"
+                )
 
                 df_w = pd.DataFrame([
-                    {"Ticker":t, "Poids(%)":round(v*100,2)}
-                    for t,v in sorted(r["weights"].items(), key=lambda x:-x[1])
+                    {"Ticker": t, "Poids (%)": round(v*100, 2)}
+                    for t, v in sorted(r["weights"].items(), key=lambda x: -x[1])
                 ])
                 st.dataframe(df_w, hide_index=True, use_container_width=True)
 
@@ -3745,6 +3835,28 @@ def page_portfolio_tracking(prices, meta):
         masi_ret  = snap_now.get("masi20_ret")
         vs_masi   = (snap_now["pnl_pct"] - masi_ret) if masi_ret is not None else None
 
+        # Compute portfolio beta vs MASI20
+        pf_beta = None
+        if prices is not None and "MASI20" in prices.columns:
+            try:
+                rets_all  = np.log(prices / prices.shift(1)).dropna()
+                r_masi_pf = rets_all["MASI20"].dropna()
+                holdings  = pf.get("holdings", {})
+                tks_held  = [t for t in holdings if t in rets_all.columns and holdings[t] > 0]
+                if tks_held and len(r_masi_pf) > 20:
+                    total_val   = sum(holdings[t] * current_prices.get(t, 0) for t in tks_held)
+                    w_held      = {t: holdings[t] * current_prices.get(t, 0) / total_val
+                                   for t in tks_held if total_val > 0}
+                    r_pf_series = rets_all[tks_held].dot(
+                        pd.Series({t: w_held.get(t, 0) for t in tks_held}))
+                    common_idx  = r_pf_series.index.intersection(r_masi_pf.index)
+                    if len(common_idx) >= 20:
+                        var_m   = float(r_masi_pf.loc[common_idx].var())
+                        cov_pm  = float(r_pf_series.loc[common_idx].cov(r_masi_pf.loc[common_idx]))
+                        pf_beta = round(cov_pm / var_m, 4) if var_m > 0 else None
+            except Exception:
+                pass
+
         with st.expander(
             f"{pnl_color} **{pf['name']}** "
             f"| NAV: {snap_now['nav']:,.0f} MAD "
@@ -3753,8 +3865,8 @@ def page_portfolio_tracking(prices, meta):
             f"| {pf['method']} | {pf['rebalance']}",
             expanded=(idx == 0)
         ):
-            # ── KPI strip ────────────────────────────────────────────────
-            k1, k2, k3, k4, k5, k6 = st.columns(6)
+            # ── KPI strip ─────────────────────────────────────────────────
+            k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
             k1.metric("NAV actuelle",
                        f"{snap_now['nav']:,.0f}",
                        f"{snap_now['pnl_pct']:+.2f}%")
@@ -3764,11 +3876,13 @@ def page_portfolio_tracking(prices, meta):
                        f"{masi20_now:,.2f}" if masi20_now else "—",
                        f"{masi_ret:+.2f}%" if masi_ret is not None else None)
             k4.metric("Alpha vs MASI20",
-                       f"{vs_masi:+.2f}%" if vs_masi is not None else "—",
-                       delta_color="normal")
-            k5.metric("Frais cumulés",
+                       f"{vs_masi:+.2f}%" if vs_masi is not None else "—")
+            k5.metric("β / MASI20",
+                       f"{pf_beta:.4f}" if pf_beta is not None else "—",
+                       help="Sensibilité du portefeuille au MASI20 (β<1 = moins volatile)")
+            k6.metric("Frais cumulés",
                        f"{pf.get('total_fees_all_time',0):,.0f} MAD")
-            k6.metric("Rééquilibrages",
+            k7.metric("Rééquilibrages",
                        pf.get("rebalance_count", 0))
 
             # ── Tabs inside each portfolio ────────────────────────────────
