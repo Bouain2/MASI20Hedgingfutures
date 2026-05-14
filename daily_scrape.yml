@@ -1,0 +1,58 @@
+name: Daily MASI20 Scrape
+
+on:
+  schedule:
+    # 15:45 Morocco time = 14:45 UTC (UTC+1, no DST)
+    - cron: "45 14 * * 1-5"   # Mon–Fri only
+  workflow_dispatch:            # allow manual trigger from GitHub UI
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      # ── 1. Checkout repo ─────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+
+      # ── 2. Python setup ───────────────────────────────────────────────────────
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      # ── 3. Install dependencies ───────────────────────────────────────────────
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pandas openpyxl xlrd requests beautifulsoup4 \
+                      selenium webdriver-manager pytz
+
+      # ── 4. Install Chromium ───────────────────────────────────────────────────
+      - name: Install Chromium
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y chromium-browser chromium-chromedriver
+          echo "CHROMEDRIVER=$(which chromedriver)" >> $GITHUB_ENV
+
+      # ── 5. Run the scraper ────────────────────────────────────────────────────
+      - name: Scrape BVC closing prices
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python scraper_job.py
+        timeout-minutes: 15
+
+      # ── 6. Commit updated Excel files ─────────────────────────────────────────
+      - name: Commit and push updated data
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/*.xlsx data/MASI20.xlsx data/tracked_portfolios.json || true
+          git diff --staged --quiet || git commit -m \
+            "🤖 Auto-scrape clôture $(TZ=Africa/Casablanca date +'%Y-%m-%d %H:%M')"
+          git push
