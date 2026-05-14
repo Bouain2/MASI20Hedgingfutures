@@ -39,15 +39,16 @@ COL_INST   = "Instrument"
 COL_TICK   = "Ticker"
 COL_OPEN   = "Ouverture"
 COL_CLOSE  = "Dernier Cours"
-COL_HIGH   = "+haut du jour"
-COL_LOW    = "+bas du jour"
+COL_HIGH   = "Plus haut du jour"
+COL_LOW    = "Plus bas du jour"
 COL_QTY    = "Nombre de titres échangés"
 COL_VOL    = "Volume des échanges"
-COL_NTRANS = "Nombre de contrats"
+COL_NTRANS = "Nombre de transactions"
+COL_VAR    = "Variation"
 COL_CAP    = "Capitalisation"
 COL_ADJ    = "Cours ajusté"
 ALL_COLS   = [COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
-              COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS, COL_CAP, COL_ADJ]
+              COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS, COL_VAR, COL_CAP, COL_ADJ]
 
 MASI20_COLS = [
     "séance", "code indice", "libellé indice", "valeur indice",
@@ -139,8 +140,8 @@ def _parse_page(html: str) -> dict:
         ("price",          ["Cours (MAD)", "Cours"]),
         ("change_pct",     ["Variation"]),
         ("open",           ["Ouverture"]),
-        ("high",           ["Plus haut"]),
-        ("low",            ["Plus bas"]),
+        ("high",           ["Plus haut", "Plus haut du jour"]),
+        ("low",            ["Plus bas", "Plus bas du jour"]),
         ("prev_close",     ["Cours de clôture veille","Cours de cloture veille",
                             "Cours de clôture préc.","Previous closing price"]),
         ("capitalisation", ["Capitalisation","Capitalisation (MAD)"]),
@@ -195,22 +196,32 @@ def scrape_ticker(ticker: str, session: requests.Session) -> dict:
 
 
 def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Clean and standardize dataframe columns."""
     df.columns = [str(c).strip() for c in df.columns]
     df = df.loc[:, ~df.columns.str.match(r'^\d+\.?\d*$|^nan$|^None$')]
     dc = COL_DATE if COL_DATE in df.columns else df.columns[0]
     df = df[df[dc].astype(str).str.strip() != dc]
     df = df[df[dc].astype(str).str.strip() != "Séance"]
+    
+    # Keep all columns that are in ALL_COLS
     keep = [c for c in ALL_COLS if c in df.columns]
     df = df[keep]
+    
+    # Add missing columns with None values
     for col in ALL_COLS:
         if col not in df.columns:
             df[col] = None
+    
+    # Convert numeric columns
     for col in ALL_COLS[3:]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    
     return df[ALL_COLS]
 
 
 def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
+    """Write or update ticker data to Excel file."""
     if not scrape.get("price"):
         return f"❌ {ticker}: no price"
 
@@ -226,6 +237,7 @@ def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
         COL_QTY:    scrape.get("qty_traded"),
         COL_VOL:    scrape.get("volume_mad"),
         COL_NTRANS: scrape.get("n_trans"),
+        COL_VAR:    scrape.get("change_pct"),
         COL_CAP:    scrape.get("capitalisation"),
         COL_ADJ:    scrape.get("price"),
     }
@@ -235,18 +247,22 @@ def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
         df = _clean_df(df)
         df["_dt"] = pd.to_datetime(df[COL_DATE], dayfirst=True, errors="coerce")
         mask = df["_dt"].dt.date == target_date
+        
         if mask.any():
+            # Update existing row
             for col, val in new_row.items():
                 if val is not None and col in df.columns:
                     df.loc[mask, col] = val
             df.drop(columns=["_dt"])[ALL_COLS].to_excel(path, index=False)
             return f"✅ updated {target_date} → {scrape['price']:.2f}"
         else:
+            # Add new row at the top
             df = df.drop(columns=["_dt"])
             pd.concat([pd.DataFrame([new_row], columns=ALL_COLS), df],
                       ignore_index=True)[ALL_COLS].to_excel(path, index=False)
             return f"✅ added {target_date} → {scrape['price']:.2f}"
     else:
+        # Create new file with all columns
         pd.DataFrame([new_row], columns=ALL_COLS).to_excel(path, index=False)
         return f"✅ created {target_date} → {scrape['price']:.2f}"
 
@@ -292,6 +308,7 @@ def scrape_masi20(session: requests.Session) -> float | None:
 
 
 def write_masi20(valeur: float, target_date: date) -> str:
+    """Write or update MASI20 data to Excel file."""
     path = DATA_DIR / "MASI20.xlsx"
     COLS = MASI20_COLS
     new_row = {
