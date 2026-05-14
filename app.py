@@ -3703,7 +3703,7 @@ def _snapshot_portfolio_nav(portfolio: dict, current_prices: dict[str, float],
     masi_ret   = (masi20_val / masi_start - 1) * 100 \
                  if masi_start and masi_start > 0 and masi20_val else None
     return {
-        "date":       date.today().isoformat(),
+        "date":       datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "nav":        round(nav, 2),
         "pnl_mad":    round(pnl, 2),
         "pnl_pct":    round(pnl_pct, 4),
@@ -3873,7 +3873,7 @@ def page_portfolio_tracking(prices, meta):
                     "holdings":          holdings,
                     "prices_at_creation": {t: current_prices.get(t) for t in holdings},
                     "snapshots": [{
-                        "date":       date.today().isoformat(),
+                        "date":       datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                         "nav":        round(initial_nav, 2),
                         "pnl_mad":    0.0,
                         "pnl_pct":    0.0,
@@ -3955,114 +3955,46 @@ def page_portfolio_tracking(prices, meta):
             f"| {pf['method']} | {pf['rebalance']}",
             expanded=(idx == 0)
         ):
-            # ── KPI strip ─────────────────────────────────────────────────
-            k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
-            k1.metric("NAV actuelle",
-                       f"{snap_now['nav']:,.0f}",
-                       f"{snap_now['pnl_pct']:+.2f}%")
-            k2.metric("P&L (MAD)",
-                       f"{snap_now['pnl_mad']:+,.0f}")
-            k3.metric("MASI20 actuel",
-                       f"{masi20_now:,.2f}" if masi20_now else "—",
-                       f"{masi_ret:+.2f}%" if masi_ret is not None else None)
-            k4.metric("Alpha vs MASI20",
-                       f"{vs_masi:+.2f}%" if vs_masi is not None else "—")
-            k5.metric("β / MASI20",
-                       f"{pf_beta:.4f}" if pf_beta is not None else "—",
-                       help="Sensibilité du portefeuille au MASI20 (β<1 = moins volatile)")
-            k6.metric("Frais cumulés",
-                       f"{pf.get('total_fees_all_time',0):,.0f} MAD")
-            k7.metric("Rééquilibrages",
-                       pf.get("rebalance_count", 0))
+            # ── KPI strip — 2 rows of 4 so values never truncate ─────────
+            r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+            r1c1.metric("NAV actuelle (MAD)",
+                        f"{snap_now['nav']:,.0f}",
+                        f"{snap_now['pnl_pct']:+.2f}%")
+            r1c2.metric("P&L (MAD)",
+                        f"{snap_now['pnl_mad']:+,.0f}")
+            r1c3.metric("MASI20 actuel",
+                        f"{masi20_now:,.2f}" if masi20_now else "—",
+                        f"{masi_ret:+.2f}%" if masi_ret is not None else None)
+            r1c4.metric("Alpha vs MASI20",
+                        f"{vs_masi:+.2f}%" if vs_masi is not None else "—")
+
+            r2c1, r2c2, r2c3, r2c4 = st.columns(4)
+            r2c1.metric("Bêta (β / MASI20)",
+                        f"{pf_beta:.4f}" if pf_beta is not None else "—")
+            r2c2.metric("Frais cumulés (MAD)",
+                        f"{pf.get('total_fees_all_time', 0):,.0f}")
+            r2c3.metric("Rééquilibrages",
+                        str(pf.get("rebalance_count", 0)))
+            r2c4.metric("Capital initial (MAD)",
+                        f"{pf.get('initial_budget', 0):,.0f}")
 
             # ── Tabs inside each portfolio ────────────────────────────────
             pt1, pt2, pt3, pt4 = st.tabs([
-                "📈 Performance", "📋 Positions", "🔄 Rééquilibrer", "🗑️ Supprimer"
+                "📋 Snapshots", "📊 Positions", "🔄 Rééquilibrer", "🗑️ Supprimer"
             ])
 
-            # ── TAB: Performance chart ────────────────────────────────────
+            # ── TAB: Snapshots history (no chart) ─────────────────────────
             with pt1:
                 snaps = pf.get("snapshots", [])
-                if len(snaps) >= 2:
-                    df_snaps = pd.DataFrame(snaps)
-                    df_snaps["date"] = pd.to_datetime(df_snaps["date"], errors="coerce")
-                    df_snaps = df_snaps.sort_values("date").reset_index(drop=True)
 
-                    # Fix: when all snapshots on same calendar day, use snapshot # as x-axis
-                    # (avoids the midnight-spike graph the user saw)
-                    unique_dates = df_snaps["date"].dt.date.nunique()
-                    if unique_dates <= 1:
-                        x_axis  = list(range(len(df_snaps)))
-                        x_label = "Snapshot #"
-                    else:
-                        x_axis  = df_snaps["date"].dt.strftime("%d/%m %H:%M").tolist()
-                        x_label = "Date / Heure"
-
-                    fig_perf = go.Figure()
-                    fig_perf.add_scatter(
-                        x=x_axis, y=df_snaps["pnl_pct"].fillna(0),
-                        name="Portefeuille (%)", mode="lines+markers",
-                        line=dict(color="#C8A951", width=2),
-                        fill="tozeroy", fillcolor="rgba(200,169,81,0.1)"
-                    )
-                    if "masi20_ret" in df_snaps.columns:
-                        fig_perf.add_scatter(
-                            x=x_axis, y=df_snaps["masi20_ret"].fillna(0),
-                            name="MASI20 (%)", mode="lines+markers",
-                            line=dict(color="#2196F3", width=2, dash="dot")
-                        )
-                    fig_perf.add_hline(y=0, line_dash="dash", line_color="#666")
-                    fig_perf.update_layout(
-                        template="plotly_dark", height=300,
-                        yaxis_title="Rendement (%)", xaxis_title=x_label,
-                        legend=dict(orientation="h", y=-0.35),
-                        margin=dict(t=10, b=50)
-                    )
-                    st.plotly_chart(fig_perf, use_container_width=True)
-
-                    fig_nav = go.Figure()
-                    fig_nav.add_scatter(
-                        x=x_axis, y=df_snaps["nav"],
-                        name="NAV (MAD)", mode="lines+markers",
-                        line=dict(color="#4CAF50", width=2),
-                        fill="tozeroy", fillcolor="rgba(76,175,80,0.08)"
-                    )
-                    fig_nav.add_hline(
-                        y=pf["initial_nav"], line_dash="dot", line_color="#aaa",
-                        annotation_text=f"NAV initiale {pf['initial_nav']:,.0f}",
-                        annotation_position="right"
-                    )
-                    fig_nav.update_layout(
-                        template="plotly_dark", height=200,
-                        yaxis_title="MAD", xaxis_title=x_label,
-                        margin=dict(t=5, b=35)
-                    )
-                    st.plotly_chart(fig_nav, use_container_width=True)
-
-                    if st.checkbox("📋 Afficher l'historique des snapshots",
-                                   key=f"show_snaps_{idx}"):
-                        df_show = df_snaps[
-                            [c for c in ["date","nav","pnl_mad","pnl_pct",
-                                          "masi20_val","masi20_ret","fees","event"]
-                             if c in df_snaps.columns]
-                        ].copy()
-                        df_show["date"] = df_show["date"].dt.strftime("%d/%m/%Y %H:%M")
-                        st.dataframe(df_show.style.format({
-                            "nav":        "{:,.0f}",
-                            "pnl_mad":    "{:+,.0f}",
-                            "pnl_pct":    "{:+.3f}%",
-                            "masi20_ret": "{:+.3f}%",
-                            "fees":       "{:,.0f}",
-                        }), hide_index=True, use_container_width=True)
-                else:
-                    st.info("Prenez au moins 2 snapshots pour voir le graphique.")
-
-                # Snapshot button — store full datetime so x-axis is meaningful
-                if st.button("📸 Prendre un snapshot maintenant", key=f"snap_{idx}"):
+                # Snapshot button first so it's always visible
+                if st.button("📸 Prendre un snapshot maintenant",
+                             key=f"snap_{idx}", type="primary"):
                     snap = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
                     snap["fees"]  = 0.0
                     snap["event"] = "snapshot"
-                    snap["date"]  = datetime.now().isoformat()  # full timestamp
+                    # Always store as full ISO datetime string — no mixing of formats
+                    snap["date"]  = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
                     pf["snapshots"].append(snap)
                     _save_portfolios(portfolios)
                     masi_str = f"{snap['masi20_ret']:+.2f}%" \
@@ -4074,6 +4006,51 @@ def page_portfolio_tracking(prices, meta):
                         f"vs MASI20={masi_str}"
                     )
                     st.rerun()
+
+                st.divider()
+
+                if not snaps:
+                    st.info("Aucun snapshot encore. Cliquez le bouton ci-dessus.")
+                else:
+                    def _parse_snap_date(raw) -> str:
+                        """
+                        Robustly parse any date/datetime string stored in snapshots.
+                        Handles: '2026-05-12', '2026-05-12T14:30:00',
+                                 '12/05/2026', '12/05/2026 14:30', None.
+                        Returns formatted string dd/mm/YYYY HH:MM or dd/mm/YYYY.
+                        """
+                        if raw is None or str(raw).strip() in ("None","nan",""):
+                            return "—"
+                        raw = str(raw).strip()
+                        # Try pandas — handles most ISO and French formats
+                        try:
+                            ts = pd.to_datetime(raw, dayfirst=True, errors="raise")
+                            if pd.isna(ts):
+                                return "—"
+                            if "T" in raw or " " in raw.split("/")[-1]:
+                                return ts.strftime("%d/%m/%Y %H:%M")
+                            return ts.strftime("%d/%m/%Y")
+                        except Exception:
+                            return raw[:16]  # return raw truncated as last resort
+
+                    snap_rows = []
+                    for s in snaps:
+                        snap_rows.append({
+                            "Date":          _parse_snap_date(s.get("date")),
+                            "NAV (MAD)":     f"{s['nav']:,.0f}" if s.get("nav") is not None else "—",
+                            "P&L (MAD)":     f"{s.get('pnl_mad', 0):+,.0f}",
+                            "P&L (%)":       f"{s.get('pnl_pct', 0):+.3f}%",
+                            "MASI20":        f"{s['masi20_val']:,.4f}" if s.get("masi20_val") else "—",
+                            "vs MASI20 (%)": f"{s['masi20_ret']:+.3f}%" if s.get("masi20_ret") is not None else "—",
+                            "Frais (MAD)":   f"{s.get('fees', 0):,.0f}",
+                            "Évènement":     s.get("event", "—"),
+                        })
+
+                    st.dataframe(
+                        pd.DataFrame(snap_rows),
+                        hide_index=True,
+                        use_container_width=True,
+                    )
 
 
             # ── TAB: Current positions ────────────────────────────────────
