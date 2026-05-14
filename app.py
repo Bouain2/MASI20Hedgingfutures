@@ -3564,6 +3564,8 @@ def page_hedge(prices, meta):
 
 # ── PORTFOLIO TRACKING ────────────────────────────────────────────────────────
 PORTFOLIOS_FILE = RESULTS_DIR / "tracked_portfolios.json"
+# Path inside the GitHub repo (relative to repo root) — used by GitHub API persistence
+_GH_PORTFOLIOS_PATH = "data/tracked_portfolios.json"
 
 # Transaction cost structure (from fees_trades_equity.xlsx)
 FEES = {
@@ -3574,18 +3576,106 @@ FEES = {
 }
 
 
+def _gh_headers() -> dict | None:
+    """Return GitHub API auth headers if secrets are configured, else None."""
+    try:
+        token = st.secrets.get("GH_TOKEN") or st.secrets.get("github", {}).get("token")
+        if token:
+            return {
+                "Authorization": f"token {token}",
+                "Accept":        "application/vnd.github.v3+json",
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _gh_repo() -> str | None:
+    """Return 'owner/repo' from secrets, e.g. 'Bouain2/MASI20Hedgingfutures'."""
+    try:
+        repo = st.secrets.get("GH_REPO") or st.secrets.get("github", {}).get("repo")
+        return repo
+    except Exception:
+        return None
+
+
 def _load_portfolios() -> list[dict]:
+    """
+    Load portfolios from GitHub first (persistent across restarts),
+    fall back to local RESULTS_DIR file, then to session_state.
+    """
+    # 1. GitHub (survives Streamlit Cloud restarts)
+    headers = _gh_headers()
+    repo    = _gh_repo()
+    if headers and repo:
+        try:
+            url  = f"https://api.github.com/repos/{repo}/contents/{_GH_PORTFOLIOS_PATH}"
+            resp = requests.get(url, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                import base64
+                content = base64.b64decode(resp.json()["content"]).decode("utf-8")
+                pfs = json.loads(content)
+                # Cache locally so subsequent reads are fast
+                RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+                PORTFOLIOS_FILE.write_text(json.dumps(pfs, indent=2, default=str))
+                return pfs
+        except Exception:
+            pass
+
+    # 2. Local file (works locally and on Streamlit Cloud within same session)
     if PORTFOLIOS_FILE.exists():
         try:
             return json.loads(PORTFOLIOS_FILE.read_text())
         except Exception:
-            return []
-    return []
+            pass
+
+    # 3. Session state (last resort — only survives current session)
+    return st.session_state.get("_portfolios_cache", [])
 
 
 def _save_portfolios(portfolios: list[dict]):
+    """
+    Save portfolios to:
+      1. Local file  (fast, used for current session reads)
+      2. GitHub repo (persistent — survives restarts)
+      3. Session state (fallback if both above fail)
+    """
+    payload_str = json.dumps(portfolios, indent=2, default=str)
+
+    # 1. Local file
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    PORTFOLIOS_FILE.write_text(json.dumps(portfolios, indent=2, default=str))
+    try:
+        PORTFOLIOS_FILE.write_text(payload_str)
+    except Exception:
+        pass
+
+    # 2. GitHub API commit
+    headers = _gh_headers()
+    repo    = _gh_repo()
+    if headers and repo:
+        try:
+            import base64
+            url       = f"https://api.github.com/repos/{repo}/contents/{_GH_PORTFOLIOS_PATH}"
+            get_resp  = requests.get(url, headers=headers, timeout=10)
+            sha       = get_resp.json().get("sha") if get_resp.status_code == 200 else None
+
+            body: dict = {
+                "message": f"Update portfolios {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                "content": base64.b64encode(payload_str.encode()).decode(),
+                "branch":  "main",
+            }
+            if sha:
+                body["sha"] = sha
+
+            put_resp = requests.put(url, headers=headers, json=body, timeout=15)
+            if put_resp.status_code not in (200, 201):
+                # Don't raise — fall through to session_state backup
+                pass
+        except Exception:
+            pass
+
+    # 3. Session state backup
+    st.session_state["_portfolios_cache"] = portfolios
 
 
 def _compute_transaction_cost(amount_mad: float) -> dict:
@@ -3806,17 +3896,17 @@ def page_portfolio_tracking(prices, meta):
                     f"({total_fees/pf_budget*100:.3f}%)"
                 )
 
-                df_alloc = pd.DataFrame(alloc_rows)
-                st.dataframe(
-                    df_alloc.style.format({
-                        "Poids (%)":     "{:.3f}",
-                        "Cours (MAD)":   "{:,.2f}",
-                        "Montant (MAD)": "{:,.0f}",
-                        "Quantité":      "{:.4f}",
-                        "Frais (MAD)":   "{:,.0f}",
-                    }),
-                    hide_index=True, use_container_width=True
-                )
+                # Show allocation table with pre-formatted strings (avoids truncation)
+                df_alloc_show = pd.DataFrame([{
+                    "Ticker":        r["Ticker"],
+                    "Société":       r["Société"],
+                    "Poids (%)":     f"{r['Poids (%)']:.2f}%",
+                    "Cours (MAD)":   f"{r['Cours (MAD)']:,.2f}",
+                    "Montant (MAD)": f"{r['Montant (MAD)']:,.0f}",
+                    "Quantité":      f"{r['Quantité']:.2f}",
+                    "Frais (MAD)":   f"{r['Frais (MAD)']:,.0f}",
+                } for r in alloc_rows])
+                st.dataframe(df_alloc_show, hide_index=True, use_container_width=True)
                 st.rerun()
 
     # ════════════════════════════════════════════════════════════════════════
