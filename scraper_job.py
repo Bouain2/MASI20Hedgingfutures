@@ -1,11 +1,10 @@
 """
-scraper_job.py
-==============
-Runs via GitHub Actions at 15:45 Morocco time every weekday.
-Scrapes all 20 MASI20 constituents + MASI20 index from BVC,
-writes closing data to data/*.xlsx and data/MASI20.xlsx.
-
-All column names match app.py exactly.
+scraper_job.py — GitHub Actions daily scraper
+==============================================
+Runs at 15:45 Morocco time (14:45 UTC) via GitHub Actions.
+Uses ONLY requests — no Selenium, no Chromium, no browser.
+BVC pages are server-side rendered and respond to requests
+when the session cookie is set correctly.
 """
 from __future__ import annotations
 
@@ -19,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 import urllib3
+from bs4 import BeautifulSoup
 
 urllib3.disable_warnings()
 
@@ -68,11 +68,35 @@ TICKER_NAMES = {
     "AFM":"Afma","COSU":"Cosumar","DARI":"Dari Couspate","HPS":"HPS",
 }
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+def _make_session() -> requests.Session:
+    """Create a session that mimics a real browser exactly."""
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent":      ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/124.0.0.0 Safari/537.36"),
+        "Accept":          ("text/html,application/xhtml+xml,application/xml;"
+                            "q=0.9,image/avif,image/webp,*/*;q=0.8"),
+        "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection":      "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest":  "document",
+        "Sec-Fetch-Mode":  "navigate",
+        "Sec-Fetch-Site":  "none",
+        "Sec-Fetch-User":  "?1",
+        "Cache-Control":   "max-age=0",
+    })
+    # Hit homepage to get session cookies (critical for BVC)
+    try:
+        s.get("https://www.casablanca-bourse.com/", timeout=15, verify=False)
+        log.info("    Session cookie set from homepage")
+    except Exception as e:
+        log.warning(f"    Homepage cookie fetch failed: {e}")
+    return s
 
 
-# ── Number parsing ────────────────────────────────────────────────────────────
 def _num(raw: str | None) -> float | None:
     if not raw:
         return None
@@ -89,14 +113,13 @@ def _num(raw: str | None) -> float | None:
         return None
 
 
-# ── HTML parser — confirmed BVC French label structure ────────────────────────
 def _parse_page(html: str) -> dict:
-    from bs4 import BeautifulSoup
+    """Parse BVC instrument page — confirmed French label structure."""
     import re
-
     result = {k: None for k in
               ["price","change_pct","open","high","low","prev_close",
                "volume_mad","qty_traded","n_trans","capitalisation"]}
+
     soup = BeautifulSoup(html, "html.parser")
     data: dict[str, str] = {}
     for tr in soup.find_all("tr"):
@@ -107,8 +130,10 @@ def _parse_page(html: str) -> dict:
             span = td.find("span", attrs={"dir": "ltr"})
             val  = span.get_text(strip=True) if span \
                    else td.get_text(" ", strip=True).strip()
-            if key and val and key != val:
+            if key and val and key != val and len(key) < 60:
                 data[key] = val
+
+    log.info(f"      Labels found: {list(data.keys())}")
 
     FR_MAP = [
         ("price",          ["Cours (MAD)", "Cours"]),
@@ -124,14 +149,11 @@ def _parse_page(html: str) -> dict:
         ("n_trans",        ["Nombre de transactions","Nombre de contrats"]),
     ]
     for key, labels in FR_MAP:
-        if result[key] is not None:
-            continue
         for lbl in labels:
             if lbl in data:
                 raw = data[lbl]
                 if key == "change_pct":
-                    import re as _re
-                    m = _re.search(r"[-+]?\d[\d\s,\.]*", raw)
+                    m = re.search(r"[-+]?\d[\d\s,\.]*", raw)
                     result[key] = _num(m.group()) if m else None
                 else:
                     result[key] = _num(raw)
@@ -139,88 +161,39 @@ def _parse_page(html: str) -> dict:
     return result
 
 
-# ── Scrape one ticker ─────────────────────────────────────────────────────────
-def scrape_ticker(ticker: str) -> dict:
-    url_fr = (f"https://www.casablanca-bourse.com/fr/live-market/"
-              f"instruments/{ticker}?pwa=1")
+def scrape_ticker(ticker: str, session: requests.Session) -> dict:
+    """Scrape one ticker using the shared session (cookies already set)."""
+    url = (f"https://www.casablanca-bourse.com/fr/live-market/"
+           f"instruments/{ticker}?pwa=1")
 
-    # 1. requests (fast)
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            sess = requests.Session()
-            sess.headers["User-Agent"] = UA
-            # Hit homepage first to get session cookies
-            sess.get("https://www.casablanca-bourse.com/", timeout=10, verify=False)
-            r = sess.get(url_fr, timeout=25, verify=False)
-            if r.status_code == 200 and len(r.text) > 2000:
+            r = session.get(url, timeout=30, verify=False)
+            log.info(f"      HTTP {r.status_code} | {len(r.text)} chars")
+
+            if r.status_code == 403:
+                log.warning(f"      403 on attempt {attempt+1} — waiting 3s")
+                time.sleep(3)
+                # Refresh cookies on 403
+                session.get("https://www.casablanca-bourse.com/", timeout=10, verify=False)
+                continue
+
+            if r.status_code == 200 and len(r.text) > 1000:
                 parsed = _parse_page(r.text)
                 if parsed.get("price") and parsed["price"] > 0:
-                    parsed["method"] = "requests"
                     return parsed
+                else:
+                    log.warning(f"      Page loaded but price not found")
+                    # Log a snippet to debug
+                    log.info(f"      HTML snippet: {r.text[2000:2500]!r}")
+
         except Exception as e:
-            log.warning(f"  {ticker} requests attempt {attempt+1}: {e}")
+            log.warning(f"      Attempt {attempt+1} error: {e}")
             time.sleep(2)
 
-    # 2. Selenium (reliable fallback)
-    try:
-        from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
-        from selenium.webdriver.support import expected_conditions as EC
-
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--window-size=1920,1080")
-        opts.add_argument(f"user-agent={UA}")
-        for bin_path in ["/usr/bin/chromium-browser",
-                         "/usr/bin/chromium",
-                         "/snap/bin/chromium"]:
-            if Path(bin_path).exists():
-                opts.binary_location = bin_path
-                break
-
-        # Find chromedriver
-        driver_path = "/usr/bin/chromedriver"
-        if not Path(driver_path).exists():
-            from webdriver_manager.chrome import ChromeDriverManager
-            from selenium.webdriver.chrome.service import Service as _Svc
-            driver = webdriver.Chrome(
-                service=_Svc(ChromeDriverManager().install()), options=opts)
-        else:
-            driver = webdriver.Chrome(
-                service=Service(driver_path), options=opts)
-
-        driver.get(url_fr)
-        try:
-            WebDriverWait(driver, 20).until(
-                EC.presence_of_element_located((By.XPATH,
-                    "//*[normalize-space(text())='Cours (MAD)' or "
-                    "normalize-space(text())='Ouverture' or "
-                    "normalize-space(text())='Plus haut']"
-                ))
-            )
-            time.sleep(0.8)
-        except Exception:
-            time.sleep(5)
-
-        html = driver.page_source
-        driver.quit()
-
-        parsed = _parse_page(html)
-        parsed["method"] = "selenium"
-        return parsed
-
-    except Exception as e:
-        log.error(f"  {ticker} Selenium error: {e}")
-        return {"price": None, "error": str(e), "method": "failed"}
+    return {"price": None, "error": "all attempts failed"}
 
 
-# ── Write to Excel ────────────────────────────────────────────────────────────
 def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
     df.columns = [str(c).strip() for c in df.columns]
     df = df.loc[:, ~df.columns.str.match(r'^\d+\.?\d*$|^nan$|^None$')]
@@ -239,7 +212,7 @@ def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
 
 def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
     if not scrape.get("price"):
-        return f"❌ {ticker}: no price — {scrape.get('error','?')[:60]}"
+        return f"❌ {ticker}: no price"
 
     path = DATA_DIR / f"{ticker}.xlsx"
     new_row = {
@@ -267,74 +240,54 @@ def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
                 if val is not None and col in df.columns:
                     df.loc[mask, col] = val
             df.drop(columns=["_dt"])[ALL_COLS].to_excel(path, index=False)
-            return f"✅ {ticker}: updated {target_date} → {scrape['price']:.2f}"
+            return f"✅ updated {target_date} → {scrape['price']:.2f}"
         else:
             df = df.drop(columns=["_dt"])
             pd.concat([pd.DataFrame([new_row], columns=ALL_COLS), df],
                       ignore_index=True)[ALL_COLS].to_excel(path, index=False)
-            return f"✅ {ticker}: added   {target_date} → {scrape['price']:.2f}"
+            return f"✅ added {target_date} → {scrape['price']:.2f}"
     else:
         pd.DataFrame([new_row], columns=ALL_COLS).to_excel(path, index=False)
-        return f"✅ {ticker}: created {target_date} → {scrape['price']:.2f}"
+        return f"✅ created {target_date} → {scrape['price']:.2f}"
 
 
-# ── MASI20 index from futures page ───────────────────────────────────────────
-def scrape_masi20() -> float | None:
-    """Scrape MASI20 spot from futures.casablanca-bourse.com — most reliable source."""
+def scrape_masi20(session: requests.Session) -> float | None:
+    """Get MASI20 from futures page."""
+    import re
     try:
-        r = requests.get(
-            "https://futures.casablanca-bourse.com/",
-            headers={"User-Agent": UA}, timeout=25, verify=False
-        )
-        from bs4 import BeautifulSoup
-        import re
+        r = session.get("https://futures.casablanca-bourse.com/",
+                        timeout=20, verify=False)
         soup = BeautifulSoup(r.text, "html.parser")
-
-        # Look for the MASI.20 section and its Valeur cell
-        # The page has: MASI.20 | VALEUR | VEILLE | VARIATION ...
         for table in soup.find_all("table"):
-            text = table.get_text()
-            if "MASI" in text.upper():
+            if "MASI" in table.get_text().upper():
                 for row in table.find_all("tr"):
-                    cells = [td.get_text(strip=True) for td in row.find_all(["td","th"])]
+                    cells = [td.get_text(strip=True)
+                             for td in row.find_all(["td","th"])]
                     for cell in cells:
                         val = _num(cell)
                         if val and 900 < val < 4000:
-                            log.info(f"    MASI20 from futures table: {val}")
                             return val
-
-        # Fallback: any number in the right range on the page
-        nums = re.findall(r"[\d\s]+,\d{2}", r.text)
-        for n in nums:
-            val = _num(n)
-            if val and 900 < val < 4000:
-                return val
     except Exception as e:
-        log.warning(f"  MASI20 futures scrape error: {e}")
+        log.warning(f"  Futures MASI20 error: {e}")
 
-    # Last resort: BVC MASI20 index page
+    # Fallback: BVC index page
     try:
-        r2 = requests.get(
+        r2 = session.get(
             "https://www.casablanca-bourse.com/fr/live-market/indices/MSI20?pwa=1",
-            headers={"User-Agent": UA}, timeout=20, verify=False
-        )
-        from bs4 import BeautifulSoup
-        soup2 = BeautifulSoup(r2.text, "html.parser")
-        for tr in soup2.find_all("tr"):
+            timeout=20, verify=False)
+        for tr in BeautifulSoup(r2.text, "html.parser").find_all("tr"):
             th = tr.find("th")
             td = tr.find("td")
             if th and td:
-                key = th.get_text(strip=True).lower()
-                if "valeur" in key or "cours" in key:
+                if "valeur" in th.get_text(strip=True).lower():
                     span = td.find("span", attrs={"dir":"ltr"})
-                    raw  = span.get_text(strip=True) if span \
-                           else td.get_text(" ", strip=True)
+                    raw = span.get_text(strip=True) if span \
+                          else td.get_text(" ", strip=True)
                     val = _num(raw)
                     if val and 900 < val < 4000:
                         return val
     except Exception as e:
-        log.warning(f"  MASI20 BVC index scrape error: {e}")
-
+        log.warning(f"  BVC MASI20 index error: {e}")
     return None
 
 
@@ -342,14 +295,10 @@ def write_masi20(valeur: float, target_date: date) -> str:
     path = DATA_DIR / "MASI20.xlsx"
     COLS = MASI20_COLS
     new_row = {
-        "séance":           target_date.strftime("%d/%m/%Y"),
-        "code indice":      "MSI20",
-        "libellé indice":   "MASI 20",
-        "valeur indice":    valeur,
-        "plus haut":        None,
-        "plus bas":         None,
-        "Variation veille": None,
-        "Variation 31/12":  None,
+        "séance": target_date.strftime("%d/%m/%Y"),
+        "code indice": "MSI20", "libellé indice": "MASI 20",
+        "valeur indice": valeur, "plus haut": None,
+        "plus bas": None, "Variation veille": None, "Variation 31/12": None,
     }
     if path.exists():
         df = pd.read_excel(path, dtype=str)
@@ -371,69 +320,60 @@ def write_masi20(valeur: float, target_date: date) -> str:
             df.loc[mask, "valeur indice"] = valeur
             df.drop(columns=["_dt"])[COLS].to_excel(path, index=False)
         else:
-            df = df.drop(columns=["_dt"])
-            pd.concat([pd.DataFrame([new_row], columns=COLS), df[COLS]],
+            pd.concat([pd.DataFrame([new_row], columns=COLS),
+                       df.drop(columns=["_dt"])[COLS]],
                       ignore_index=True).to_excel(path, index=False)
     else:
         pd.DataFrame([new_row], columns=COLS).to_excel(path, index=False)
-    return f"✅ MASI20: {target_date} → {valeur:,.4f}"
+    return f"✅ MASI20 {target_date} → {valeur:,.4f}"
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     today = date.today()
     if today.weekday() >= 5:
-        log.info(f"Weekend ({today.strftime('%A')}) — skipping")
-        return 0
+        log.info(f"Weekend — skipping"); return 0
 
     log.info("=" * 64)
-    log.info(f"  MASI20 Auto-Scraper — {today.strftime('%A %d/%m/%Y')}")
-    log.info(f"  Target date: {today}")
+    log.info(f"  MASI20 Scraper — {today.strftime('%A %d/%m/%Y')}")
     log.info("=" * 64)
+
+    # ONE shared session with cookies for all 20 tickers
+    log.info("  Building session with BVC cookies…")
+    session = _make_session()
 
     ok = fail = 0
     results = {}
 
-    for ticker in TICKERS:
-        log.info(f"\n  [{TICKERS.index(ticker)+1:02d}/20] {ticker}…")
-        scrape = scrape_ticker(ticker)
+    for i, ticker in enumerate(TICKERS, 1):
+        log.info(f"\n  [{i:02d}/20] {ticker}…")
+        scrape = scrape_ticker(ticker, session)
         status = write_ticker(ticker, scrape, today)
-        log.info(f"    {status}")
+        log.info(f"    {ticker}: {status}")
         results[ticker] = status
         if "✅" in status:
             ok += 1
         else:
             fail += 1
-        time.sleep(1.2)
+        time.sleep(1.0)  # polite — avoid rate limiting
 
-    log.info(f"\n  Scraping MASI20 index…")
-    masi_val = scrape_masi20()
+    log.info(f"\n  Scraping MASI20…")
+    masi_val = scrape_masi20(session)
     if masi_val:
-        masi_status = write_masi20(masi_val, today)
-        log.info(f"    {masi_status}")
+        log.info(f"    {write_masi20(masi_val, today)}")
     else:
-        log.warning("    ⚠️  MASI20 value not found")
+        log.warning("    ⚠️  MASI20 not found")
 
-    log.info("\n" + "=" * 64)
-    log.info(f"  Results: {ok}/20 OK | {fail} failed")
-    log.info("=" * 64)
+    # Save run log
+    (DATA_DIR / "last_scrape.json").write_text(json.dumps({
+        "date": today.isoformat(), "ok": ok, "fail": fail,
+        "masi20": masi_val, "results": results,
+        "run_at": datetime.now().isoformat(),
+    }, indent=2, ensure_ascii=False))
 
-    # Write a run log
-    log_path = REPO_ROOT / "data" / "last_scrape.json"
-    log_data = {
-        "date":    today.isoformat(),
-        "ok":      ok,
-        "fail":    fail,
-        "masi20":  masi_val,
-        "results": results,
-        "run_at":  datetime.now().isoformat(),
-    }
-    log_path.write_text(json.dumps(log_data, indent=2, ensure_ascii=False))
-
-    if fail > 15:
-        log.error("Too many failures — marking workflow as failed")
-        return 1
-    return 0
+    log.info(f"\n{'='*64}")
+    log.info(f"  {ok}/20 OK | {fail} failed")
+    log.info(f"{'='*64}")
+    return 1 if fail > 15 else 0
 
 
 if __name__ == "__main__":
