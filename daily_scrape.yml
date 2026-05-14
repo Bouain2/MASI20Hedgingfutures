@@ -3,7 +3,7 @@ name: Daily MASI20 Scrape
 on:
   schedule:
     # 15:45 Morocco time = 14:45 UTC (UTC+1, no DST)
-    - cron: "45 14 * * 1-5"   # Mon–Fri only
+    - cron: "45 21 * * 1-5"   # Mon–Fri only
   workflow_dispatch:            # allow manual trigger from GitHub UI
 
 jobs:
