@@ -1,10 +1,21 @@
 """
 scraper_job.py — GitHub Actions daily scraper
 ==============================================
-Runs at 15:45 Morocco time (14:45 UTC) via GitHub Actions.
-Uses ONLY requests — no Selenium, no Chromium, no browser.
-BVC pages are server-side rendered and respond to requests
-when the session cookie is set correctly.
+Exact column schema (must match original xlsx files):
+  Séance | Instrument | Ticker | Ouverture | Dernier Cours |
+  +haut du jour | +bas du jour | Nombre de titres échangés |
+  Volume des échanges | Nombre de contrats | Capitalisation | Cours ajusté
+
+BVC French label → Excel column mapping (confirmed from live data):
+  Cours (MAD)              → Dernier Cours
+  Ouverture                → Ouverture
+  Plus haut                → +haut du jour
+  Plus bas                 → +bas du jour
+  Quantité échangée        → Nombre de titres échangés
+  Volume des échanges      → Volume des échanges
+  Nombre de transactions   → Nombre de contrats
+  Capitalisation           → Capitalisation
+  Cours de clôture veille  → NOT stored (prev close, not today's data)
 """
 from __future__ import annotations
 
@@ -33,22 +44,24 @@ REPO_ROOT = Path(__file__).resolve().parent
 DATA_DIR  = REPO_ROOT / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
-# ── Column constants — must match app.py exactly ──────────────────────────────
+# ── EXACT column names from original xlsx files ───────────────────────────────
 COL_DATE   = "Séance"
 COL_INST   = "Instrument"
 COL_TICK   = "Ticker"
 COL_OPEN   = "Ouverture"
 COL_CLOSE  = "Dernier Cours"
-COL_HIGH   = "Plus haut du jour"
-COL_LOW    = "Plus bas du jour"
+COL_HIGH   = "+haut du jour"        # NOT "Plus haut du jour"
+COL_LOW    = "+bas du jour"         # NOT "Plus bas du jour"
 COL_QTY    = "Nombre de titres échangés"
 COL_VOL    = "Volume des échanges"
-COL_NTRANS = "Nombre de transactions"
-COL_VAR    = "Variation"
+COL_NTRANS = "Nombre de contrats"   # NOT "Nombre de transactions"
 COL_CAP    = "Capitalisation"
 COL_ADJ    = "Cours ajusté"
-ALL_COLS   = [COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
-              COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS, COL_VAR, COL_CAP, COL_ADJ]
+
+ALL_COLS = [
+    COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
+    COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS, COL_CAP, COL_ADJ
+]
 
 MASI20_COLS = [
     "séance", "code indice", "libellé indice", "valeur indice",
@@ -71,7 +84,6 @@ TICKER_NAMES = {
 
 
 def _make_session() -> requests.Session:
-    """Create a session that mimics a real browser exactly."""
     s = requests.Session()
     s.headers.update({
         "User-Agent":      ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -89,7 +101,6 @@ def _make_session() -> requests.Session:
         "Sec-Fetch-User":  "?1",
         "Cache-Control":   "max-age=0",
     })
-    # Hit homepage to get session cookies (critical for BVC)
     try:
         s.get("https://www.casablanca-bourse.com/", timeout=15, verify=False)
         log.info("    Session cookie set from homepage")
@@ -115,11 +126,24 @@ def _num(raw: str | None) -> float | None:
 
 
 def _parse_page(html: str) -> dict:
-    """Parse BVC instrument page — confirmed French label structure."""
+    """
+    Parse BVC French instrument page.
+
+    BVC French label → scrape key:
+      Cours (MAD)             → price      → COL_CLOSE (Dernier Cours)
+      Ouverture               → open       → COL_OPEN
+      Plus haut               → high       → COL_HIGH  (+haut du jour)
+      Plus bas                → low        → COL_LOW   (+bas du jour)
+      Cours de clôture veille → prev_close → NOT written to xlsx
+      Capitalisation          → cap        → COL_CAP
+      Volume des échanges     → vol        → COL_VOL
+      Quantité échangée       → qty        → COL_QTY
+      Nombre de transactions  → ntrans     → COL_NTRANS (Nombre de contrats)
+    """
     import re
     result = {k: None for k in
-              ["price","change_pct","open","high","low","prev_close",
-               "volume_mad","qty_traded","n_trans","capitalisation"]}
+              ["price", "open", "high", "low", "prev_close",
+               "vol", "qty", "ntrans", "cap"]}
 
     soup = BeautifulSoup(html, "html.parser")
     data: dict[str, str] = {}
@@ -136,57 +160,61 @@ def _parse_page(html: str) -> dict:
 
     log.info(f"      Labels found: {list(data.keys())}")
 
-    FR_MAP = [
-        ("price",          ["Cours (MAD)", "Cours"]),
-        ("change_pct",     ["Variation"]),
-        ("open",           ["Ouverture"]),
-        ("high",           ["Plus haut", "Plus haut du jour"]),
-        ("low",            ["Plus bas", "Plus bas du jour"]),
-        ("prev_close",     ["Cours de clôture veille","Cours de cloture veille",
-                            "Cours de clôture préc.","Previous closing price"]),
-        ("capitalisation", ["Capitalisation","Capitalisation (MAD)"]),
-        ("volume_mad",     ["Volume des échanges (MAD)","Volume des échanges","Volume"]),
-        ("qty_traded",     ["Quantité échangée","Nombre de titres échangés"]),
-        ("n_trans",        ["Nombre de transactions","Nombre de contrats"]),
+    # Exact label-to-key mapping — ONLY French labels
+    LABEL_MAP = [
+        # (scrape_key, [exact_french_labels_in_priority_order])
+        ("price",      ["Cours (MAD)"]),
+        ("open",       ["Ouverture"]),
+        ("high",       ["Plus haut"]),           # → +haut du jour
+        ("low",        ["Plus bas"]),             # → +bas du jour
+        ("prev_close", ["Cours de clôture veille",
+                        "Cours de cloture veille",
+                        "Cours de clôture préc."]),
+        ("cap",        ["Capitalisation", "Capitalisation (MAD)"]),
+        ("vol",        ["Volume des échanges (MAD)",
+                        "Volume des échanges",
+                        "Volume"]),
+        ("qty",        ["Quantité échangée",
+                        "Nombre de titres échangés"]),
+        ("ntrans",     ["Nombre de transactions",
+                        "Nombre de contrats"]),
     ]
-    for key, labels in FR_MAP:
+    for key, labels in LABEL_MAP:
         for lbl in labels:
             if lbl in data:
-                raw = data[lbl]
-                if key == "change_pct":
-                    m = re.search(r"[-+]?\d[\d\s,\.]*", raw)
-                    result[key] = _num(m.group()) if m else None
-                else:
-                    result[key] = _num(raw)
+                result[key] = _num(data[lbl])
                 break
+
     return result
 
 
 def scrape_ticker(ticker: str, session: requests.Session) -> dict:
-    """Scrape one ticker using the shared session (cookies already set)."""
     url = (f"https://www.casablanca-bourse.com/fr/live-market/"
            f"instruments/{ticker}?pwa=1")
 
     for attempt in range(3):
         try:
             r = session.get(url, timeout=30, verify=False)
-            log.info(f"      HTTP {r.status_code} | {len(r.text)} chars")
+            log.info(f"      HTTP {r.status_code} | {len(r.text):,} chars")
 
             if r.status_code == 403:
-                log.warning(f"      403 on attempt {attempt+1} — waiting 3s")
+                log.warning(f"      403 attempt {attempt+1} — refreshing cookies")
                 time.sleep(3)
-                # Refresh cookies on 403
-                session.get("https://www.casablanca-bourse.com/", timeout=10, verify=False)
+                session.get("https://www.casablanca-bourse.com/",
+                            timeout=10, verify=False)
                 continue
 
             if r.status_code == 200 and len(r.text) > 1000:
                 parsed = _parse_page(r.text)
+                log.info(f"      price={parsed.get('price')} "
+                         f"open={parsed.get('open')} "
+                         f"high={parsed.get('high')} "
+                         f"low={parsed.get('low')} "
+                         f"vol={parsed.get('vol')}")
                 if parsed.get("price") and parsed["price"] > 0:
                     return parsed
                 else:
-                    log.warning(f"      Page loaded but price not found")
-                    # Log a snippet to debug
-                    log.info(f"      HTML snippet: {r.text[2000:2500]!r}")
+                    log.warning("      Page loaded but price=None — check labels above")
 
         except Exception as e:
             log.warning(f"      Attempt {attempt+1} error: {e}")
@@ -195,81 +223,103 @@ def scrape_ticker(ticker: str, session: requests.Session) -> dict:
     return {"price": None, "error": "all attempts failed"}
 
 
-def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Clean and standardize dataframe columns."""
+def _normalise_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Enforce exact ALL_COLS schema:
+    - Strip column name whitespace
+    - Rename any legacy column names to current schema
+    - Drop unrecognised columns (Variation, etc.)
+    - Add missing columns as NaN
+    - Remove duplicate header rows
+    - Convert numeric columns
+    """
     df.columns = [str(c).strip() for c in df.columns]
-    df = df.loc[:, ~df.columns.str.match(r'^\d+\.?\d*$|^nan$|^None$')]
+
+    # Rename legacy column names to canonical names
+    legacy = {
+        "Plus haut du jour":      "+haut du jour",
+        "Plus bas du jour":       "+bas du jour",
+        "Nombre de transactions": "Nombre de contrats",
+        "+Haut du jour":          "+haut du jour",
+        "+Bas du jour":           "+bas du jour",
+    }
+    df = df.rename(columns=legacy)
+
+    # Drop columns not in schema (e.g. Variation added by mistake)
+    df = df.loc[:, [c for c in df.columns if c in ALL_COLS]]
+
+    # Drop duplicate header rows
     dc = COL_DATE if COL_DATE in df.columns else df.columns[0]
     df = df[df[dc].astype(str).str.strip() != dc]
     df = df[df[dc].astype(str).str.strip() != "Séance"]
-    
-    # Keep all columns that are in ALL_COLS
-    keep = [c for c in ALL_COLS if c in df.columns]
-    df = df[keep]
-    
-    # Add missing columns with None values
+
+    # Add missing columns
     for col in ALL_COLS:
         if col not in df.columns:
             df[col] = None
-    
-    # Convert numeric columns
-    for col in ALL_COLS[3:]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    
-    return df[ALL_COLS]
+
+    # Enforce column order and convert numerics
+    df = df[ALL_COLS]
+    for col in ALL_COLS[3:]:   # skip Séance, Instrument, Ticker
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    return df
 
 
 def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
-    """Write or update ticker data to Excel file."""
     if not scrape.get("price"):
-        return f"❌ {ticker}: no price"
+        return f"❌ no price"
 
     path = DATA_DIR / f"{ticker}.xlsx"
+    inst = TICKER_NAMES.get(ticker, ticker)
+
+    # Build new row with EXACT column names
     new_row = {
         COL_DATE:   target_date.strftime("%d/%m/%Y"),
-        COL_INST:   TICKER_NAMES.get(ticker, ticker),
+        COL_INST:   inst,
         COL_TICK:   ticker,
         COL_OPEN:   scrape.get("open"),
-        COL_CLOSE:  scrape.get("price"),
-        COL_HIGH:   scrape.get("high"),
-        COL_LOW:    scrape.get("low"),
-        COL_QTY:    scrape.get("qty_traded"),
-        COL_VOL:    scrape.get("volume_mad"),
-        COL_NTRANS: scrape.get("n_trans"),
-        COL_VAR:    scrape.get("change_pct"),
-        COL_CAP:    scrape.get("capitalisation"),
-        COL_ADJ:    scrape.get("price"),
+        COL_CLOSE:  scrape.get("price"),     # Dernier Cours = today's price
+        COL_HIGH:   scrape.get("high"),      # +haut du jour ← Plus haut
+        COL_LOW:    scrape.get("low"),       # +bas du jour  ← Plus bas
+        COL_QTY:    scrape.get("qty"),
+        COL_VOL:    scrape.get("vol"),
+        COL_NTRANS: scrape.get("ntrans"),
+        COL_CAP:    scrape.get("cap"),
+        COL_ADJ:    scrape.get("price"),     # Cours ajusté = same as close
     }
 
     if path.exists():
-        df = pd.read_excel(path, dtype={COL_DATE: str})
-        df = _clean_df(df)
+        try:
+            df = pd.read_excel(path, dtype={COL_DATE: str})
+        except Exception as e:
+            return f"❌ read error: {e}"
+
+        df = _normalise_df(df)
         df["_dt"] = pd.to_datetime(df[COL_DATE], dayfirst=True, errors="coerce")
         mask = df["_dt"].dt.date == target_date
-        
+
         if mask.any():
-            # Update existing row
             for col, val in new_row.items():
                 if val is not None and col in df.columns:
                     df.loc[mask, col] = val
             df.drop(columns=["_dt"])[ALL_COLS].to_excel(path, index=False)
             return f"✅ updated {target_date} → {scrape['price']:.2f}"
         else:
-            # Add new row at the top
             df = df.drop(columns=["_dt"])
-            pd.concat([pd.DataFrame([new_row], columns=ALL_COLS), df],
-                      ignore_index=True)[ALL_COLS].to_excel(path, index=False)
+            combined = pd.concat(
+                [pd.DataFrame([new_row], columns=ALL_COLS), df],
+                ignore_index=True
+            )
+            combined[ALL_COLS].to_excel(path, index=False)
             return f"✅ added {target_date} → {scrape['price']:.2f}"
     else:
-        # Create new file with all columns
         pd.DataFrame([new_row], columns=ALL_COLS).to_excel(path, index=False)
         return f"✅ created {target_date} → {scrape['price']:.2f}"
 
 
 def scrape_masi20(session: requests.Session) -> float | None:
-    """Get MASI20 from futures page."""
-    import re
+    # Try futures page first
     try:
         r = session.get("https://futures.casablanca-bourse.com/",
                         timeout=20, verify=False)
@@ -282,11 +332,12 @@ def scrape_masi20(session: requests.Session) -> float | None:
                     for cell in cells:
                         val = _num(cell)
                         if val and 900 < val < 4000:
+                            log.info(f"      MASI20 from futures: {val}")
                             return val
     except Exception as e:
-        log.warning(f"  Futures MASI20 error: {e}")
+        log.warning(f"      Futures error: {e}")
 
-    # Fallback: BVC index page
+    # Fallback: BVC MASI20 index page
     try:
         r2 = session.get(
             "https://www.casablanca-bourse.com/fr/live-market/indices/MSI20?pwa=1",
@@ -294,32 +345,36 @@ def scrape_masi20(session: requests.Session) -> float | None:
         for tr in BeautifulSoup(r2.text, "html.parser").find_all("tr"):
             th = tr.find("th")
             td = tr.find("td")
-            if th and td:
-                if "valeur" in th.get_text(strip=True).lower():
-                    span = td.find("span", attrs={"dir":"ltr"})
-                    raw = span.get_text(strip=True) if span \
-                          else td.get_text(" ", strip=True)
-                    val = _num(raw)
-                    if val and 900 < val < 4000:
-                        return val
+            if th and td and "valeur" in th.get_text(strip=True).lower():
+                span = td.find("span", attrs={"dir": "ltr"})
+                val  = _num(span.get_text(strip=True) if span
+                            else td.get_text(" ", strip=True))
+                if val and 900 < val < 4000:
+                    log.info(f"      MASI20 from BVC index: {val}")
+                    return val
     except Exception as e:
-        log.warning(f"  BVC MASI20 index error: {e}")
+        log.warning(f"      BVC index error: {e}")
+
     return None
 
 
 def write_masi20(valeur: float, target_date: date) -> str:
-    """Write or update MASI20 data to Excel file."""
     path = DATA_DIR / "MASI20.xlsx"
     COLS = MASI20_COLS
     new_row = {
-        "séance": target_date.strftime("%d/%m/%Y"),
-        "code indice": "MSI20", "libellé indice": "MASI 20",
-        "valeur indice": valeur, "plus haut": None,
-        "plus bas": None, "Variation veille": None, "Variation 31/12": None,
+        "séance":           target_date.strftime("%d/%m/%Y"),
+        "code indice":      "MSI20",
+        "libellé indice":   "MASI 20",
+        "valeur indice":    valeur,
+        "plus haut":        None,
+        "plus bas":         None,
+        "Variation veille": None,
+        "Variation 31/12":  None,
     }
     if path.exists():
         df = pd.read_excel(path, dtype=str)
         df.columns = [str(c).strip() for c in df.columns]
+        # Deduplicate columns (case-insensitive)
         seen, keep = set(), []
         for c in df.columns:
             if c.lower() not in seen:
@@ -337,9 +392,11 @@ def write_masi20(valeur: float, target_date: date) -> str:
             df.loc[mask, "valeur indice"] = valeur
             df.drop(columns=["_dt"])[COLS].to_excel(path, index=False)
         else:
-            pd.concat([pd.DataFrame([new_row], columns=COLS),
-                       df.drop(columns=["_dt"])[COLS]],
-                      ignore_index=True).to_excel(path, index=False)
+            pd.concat(
+                [pd.DataFrame([new_row], columns=COLS),
+                 df.drop(columns=["_dt"])[COLS]],
+                ignore_index=True
+            ).to_excel(path, index=False)
     else:
         pd.DataFrame([new_row], columns=COLS).to_excel(path, index=False)
     return f"✅ MASI20 {target_date} → {valeur:,.4f}"
@@ -348,14 +405,15 @@ def write_masi20(valeur: float, target_date: date) -> str:
 def main():
     today = date.today()
     if today.weekday() >= 5:
-        log.info(f"Weekend — skipping"); return 0
+        log.info(f"Weekend ({today.strftime('%A')}) — skipping")
+        return 0
 
     log.info("=" * 64)
     log.info(f"  MASI20 Scraper — {today.strftime('%A %d/%m/%Y')}")
+    log.info(f"  Expected columns: {ALL_COLS}")
     log.info("=" * 64)
 
-    # ONE shared session with cookies for all 20 tickers
-    log.info("  Building session with BVC cookies…")
+    log.info("  Building BVC session…")
     session = _make_session()
 
     ok = fail = 0
@@ -365,13 +423,11 @@ def main():
         log.info(f"\n  [{i:02d}/20] {ticker}…")
         scrape = scrape_ticker(ticker, session)
         status = write_ticker(ticker, scrape, today)
-        log.info(f"    {ticker}: {status}")
+        log.info(f"    → {status}")
         results[ticker] = status
-        if "✅" in status:
-            ok += 1
-        else:
-            fail += 1
-        time.sleep(1.0)  # polite — avoid rate limiting
+        ok   += 1 if "✅" in status else 0
+        fail += 1 if "❌" in status else 0
+        time.sleep(1.0)
 
     log.info(f"\n  Scraping MASI20…")
     masi_val = scrape_masi20(session)
@@ -382,13 +438,16 @@ def main():
 
     # Save run log
     (DATA_DIR / "last_scrape.json").write_text(json.dumps({
-        "date": today.isoformat(), "ok": ok, "fail": fail,
-        "masi20": masi_val, "results": results,
+        "date": today.isoformat(),
+        "ok": ok, "fail": fail,
+        "masi20": masi_val,
+        "results": results,
         "run_at": datetime.now().isoformat(),
+        "columns": ALL_COLS,
     }, indent=2, ensure_ascii=False))
 
     log.info(f"\n{'='*64}")
-    log.info(f"  {ok}/20 OK | {fail} failed")
+    log.info(f"  Result: {ok}/20 OK | {fail} failed")
     log.info(f"{'='*64}")
     return 1 if fail > 15 else 0
 
