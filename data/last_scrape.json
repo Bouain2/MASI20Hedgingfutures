@@ -1,0 +1,43 @@
+{
+  "date": "2026-05-15",
+  "ok": 20,
+  "fail": 0,
+  "masi20": 1345.2,
+  "results": {
+    "ADH": "✅ added → 32.50",
+    "ADI": "✅ added → 435.10",
+    "AKT": "✅ added → 1200.00",
+    "ATW": "✅ added → 685.00",
+    "BCP": "✅ added → 239.00",
+    "BOA": "✅ added → 200.00",
+    "CDM": "✅ added → 1002.00",
+    "CFG": "✅ added → 205.00",
+    "CMA": "✅ added → 1656.00",
+    "CMG": "✅ added → 370.00",
+    "CSR": "✅ added → 183.00",
+    "IAM": "✅ added → 93.01",
+    "JET": "✅ added → 2270.00",
+    "LBV": "✅ added → 3900.00",
+    "LHM": "✅ added → 1800.00",
+    "MSA": "✅ added → 832.00",
+    "RDS": "✅ added → 169.95",
+    "SID": "✅ added → 2105.00",
+    "TGC": "✅ added → 771.00",
+    "TQM": "✅ added → 1740.00"
+  },
+  "run_at": "2026-05-15T16:26:15.112575",
+  "columns": [
+    "Séance",
+    "Instrument",
+    "Ticker",
+    "Ouverture",
+    "Dernier Cours",
+    "+haut du jour",
+    "+bas du jour",
+    "Nombre de titres échangés",
+    "Volume des échanges",
+    "Nombre de contrats",
+    "Capitalisation",
+    "Cours ajusté"
+  ]
+}
