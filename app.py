@@ -181,21 +181,22 @@ SECTORS = {
 #  EXCEL COLUMNS  (unified single format — same as ATW.xlsx)
 # ─────────────────────────────────────────────────────────────────────────────
 COL_DATE   = "Séance"
-COL_OPEN   = "Ouverture"
-COL_CLOSE  = "Dernier Cours"
-COL_HIGH   = "+haut du jour"
-COL_LOW    = "+bas du jour"
-COL_QTY    = "Nombre de titres échangés"
-COL_VOL    = "Volume des échanges"
-COL_NTRANS = "Nombre de contrats"
-COL_CAP    = "Capitalisation"
-COL_ADJ    = "Cours ajusté"
 COL_INST   = "Instrument"
 COL_TICK   = "Ticker"
+COL_OPEN   = "Ouverture"
+COL_CLOSE  = "Dernier Cours"
+COL_HIGH   = "+haut du jour"        # NOT "Plus haut du jour"
+COL_LOW    = "+bas du jour"         # NOT "Plus bas du jour"
+COL_QTY    = "Nombre de titres échangés"
+COL_VOL    = "Volume des échanges"
+COL_NTRANS = "Nombre de contrats"   # NOT "Nombre de transactions"
+COL_CAP    = "Capitalisation"
+COL_ADJ    = "Cours ajusté"
 
-ALL_COLS   = [COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
-              COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS,
-              COL_CAP, COL_ADJ]
+ALL_COLS = [
+    COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
+    COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS, COL_CAP, COL_ADJ
+]
 
 FEES = dict(intermediation=0.002, sbvc=0.001, tva=0.0003,
             one_way=0.0033, round_trip=0.0066)
@@ -946,14 +947,14 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
         COL_INST:   inst_name,
         COL_TICK:   ticker,
         COL_OPEN:   scrape.get("open"),
-        COL_CLOSE:  scrape.get("price"),
-        COL_HIGH:   scrape.get("high"),
-        COL_LOW:    scrape.get("low"),
-        COL_QTY:    scrape.get("qty_traded"),
-        COL_VOL:    scrape.get("volume_mad"),
-        COL_NTRANS: scrape.get("n_trans"),
-        COL_CAP:    scrape.get("capitalisation"),
-        COL_ADJ:    scrape.get("price"),
+        COL_CLOSE:  scrape.get("price"),      # Dernier Cours = today's closing price
+        COL_HIGH:   scrape.get("high"),       # +haut du jour ← BVC "Plus haut"
+        COL_LOW:    scrape.get("low"),        # +bas du jour  ← BVC "Plus bas"
+        COL_QTY:    scrape.get("qty_traded") or scrape.get("qty"),
+        COL_VOL:    scrape.get("volume_mad") or scrape.get("vol"),
+        COL_NTRANS: scrape.get("n_trans")    or scrape.get("ntrans"),
+        COL_CAP:    scrape.get("capitalisation") or scrape.get("cap"),
+        COL_ADJ:    scrape.get("price"),      # Cours ajusté = same as close
     }
 
     # Determine completeness for the status tag only
@@ -965,29 +966,42 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
 
     def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
         """
-        Normalise to ALL_COLS schema:
-        - Strip whitespace from column names
-        - Drop unnamed / numeric index columns
-        - Drop any row where the Séance cell equals 'Séance' (duplicate header)
-        - Enforce ALL_COLS column order, add missing cols as NaN
+        Enforce exact ALL_COLS schema:
+        - Rename legacy/wrong column names to canonical names
+        - Drop unrecognised columns (e.g. Variation added by old scraper)
+        - Remove duplicate header rows
+        - Add missing columns as NaN
+        - Convert numerics
         """
         df.columns = [str(c).strip() for c in df.columns]
-        # Drop unnamed/numeric columns
-        df = df.loc[:, ~df.columns.str.match(r'^\d+\.?\d*$|^nan$|^None$')]
-        # Drop stale header rows (row where COL_DATE == 'Séance' or COL_CLOSE == 'Dernier Cours')
+
+        # Rename any wrong column names back to original schema
+        legacy_rename = {
+            "Plus haut du jour":      "+haut du jour",
+            "Plus bas du jour":       "+bas du jour",
+            "Nombre de transactions": "Nombre de contrats",
+            "+Haut du jour":          "+haut du jour",
+            "+Bas du jour":           "+bas du jour",
+        }
+        df = df.rename(columns=legacy_rename)
+
+        # Drop columns not in schema
+        df = df.loc[:, [c for c in df.columns if c in ALL_COLS]]
+
+        # Drop duplicate header rows
         date_col = COL_DATE if COL_DATE in df.columns else df.columns[0]
         df = df[df[date_col].astype(str).str.strip() != date_col]
         df = df[df[date_col].astype(str).str.strip() != "Séance"]
-        # Keep only recognised columns in order
-        keep = [c for c in ALL_COLS if c in df.columns]
-        df = df[keep]
+
+        # Add missing columns
         for col in ALL_COLS:
             if col not in df.columns:
                 df[col] = None
-        # Convert numeric columns from str (read_excel dtype={date:str} keeps others as-is)
-        for col in ALL_COLS[3:]:   # skip Séance, Instrument, Ticker
+
+        df = df[ALL_COLS]
+        for col in ALL_COLS[3:]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        return df[ALL_COLS]
+        return df
 
     if path.exists():
         try:
@@ -3714,10 +3728,75 @@ def _snapshot_portfolio_nav(portfolio: dict, current_prices: dict[str, float],
 
 def page_portfolio_tracking(prices, meta):
     st.title("📊 Suivi de Portefeuilles — Backtesting & Tracking")
-    st.markdown(
-        "Créez et suivez plusieurs portefeuilles basés sur les poids Lasso/Bayes/manuels. "
-        "Comparez chaque portefeuille contre le MASI20 dans le temps."
-    )
+
+    # ── Persistence status banner ─────────────────────────────────────────────
+    has_gh = bool(_gh_headers() and _gh_repo())
+    if has_gh:
+        st.success(
+            "✅ **Persistance GitHub active** — vos portefeuilles sont sauvegardés "
+            "dans le dépôt et survivent aux redémarrages."
+        )
+    else:
+        st.error(
+            "⚠️ **Secrets GitHub non configurés** — les portefeuilles seront perdus "
+            "à chaque redémarrage de l'application.\n\n"
+            "**Action requise :** dans Streamlit Cloud → Settings → Secrets, ajoutez :\n"
+            "```toml\n"
+            "GH_TOKEN = \"ghp_xxxxxxxxxxxxxxxxxxxx\"\n"
+            "GH_REPO  = \"Bouain2/MASI20Hedgingfutures\"\n"
+            "```\n"
+            "Générez le token sur github.com → Settings → Developer Settings → "
+            "Personal Access Tokens → Classic → cochez **repo**."
+        )
+        # Manual backup/restore as emergency fallback
+        with st.expander("💾 Sauvegarde / Restauration manuelle (solution temporaire)",
+                         expanded=True):
+            st.markdown(
+                "Tant que les secrets ne sont pas configurés, utilisez ces boutons "
+                "pour exporter vos portefeuilles avant de fermer l'app, "
+                "et les réimporter à la prochaine ouverture."
+            )
+            portfolios_tmp = st.session_state.get("_portfolios_cache", [])
+
+            # Export button
+            if portfolios_tmp:
+                st.download_button(
+                    "⬇️ Télécharger mes portefeuilles (JSON)",
+                    data=json.dumps(portfolios_tmp, indent=2, default=str),
+                    file_name=f"portfolios_{date.today()}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                    key="dl_portfolios",
+                )
+            else:
+                st.info("Aucun portefeuille en session — rien à exporter.")
+
+            # Import button
+            uploaded = st.file_uploader(
+                "⬆️ Restaurer depuis un fichier JSON",
+                type="json",
+                key="ul_portfolios",
+            )
+            if uploaded is not None:
+                try:
+                    restored = json.loads(uploaded.read())
+                    if isinstance(restored, list):
+                        st.session_state["_portfolios_cache"] = restored
+                        # Also write to local file for this session
+                        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+                        PORTFOLIOS_FILE.write_text(
+                            json.dumps(restored, indent=2, default=str))
+                        st.success(
+                            f"✅ {len(restored)} portefeuille(s) restauré(s). "
+                            "Rechargez la page."
+                        )
+                        st.rerun()
+                    else:
+                        st.error("Format invalide — le fichier doit contenir une liste JSON.")
+                except Exception as e:
+                    st.error(f"Erreur de lecture: {e}")
+
+    st.divider()
 
     # ── Fee reference (from fees_trades_equity.xlsx) ─────────────────────────
     with st.expander("💸 Barème de frais BVC (fees_trades_equity.xlsx)", expanded=False):
@@ -4081,20 +4160,16 @@ def page_portfolio_tracking(prices, meta):
 
                 df_pos = pd.DataFrame(pos_rows)
                 if not df_pos.empty:
-                    st.dataframe(
-                        df_pos.style.format({
-                            "Quantité":      "{:.4f}",
-                            "Px création":   "{:,.2f}",
-                            "Px actuel":     "{:,.2f}",
-                            "Val. actuelle": "{:,.0f}",
-                            "P&L (MAD)":     "{:+,.0f}",
-                            "P&L (%)":       "{:+.2f}%",
-                            "Poids actuel":  "{:.2f}%",
-                        }).background_gradient(subset=["P&L (%)"], cmap="RdYlGn"),
-                        hide_index=True, use_container_width=True
-                    )
+                    df_disp = df_pos.copy()
+                    for _c, _fmt in [("Quantité","{:.4f}"), ("Px création","{:,.2f}"),
+                                     ("Px actuel","{:,.2f}"), ("Val. actuelle","{:,.0f}"),
+                                     ("P&L (MAD)","{:+,.0f}"), ("P&L (%)","{:+.2f}%"),
+                                     ("Poids actuel","{:.2f}%")]:
+                        if _c in df_pos.columns and df_pos[_c].dtype != object:
+                            df_disp[_c] = pd.to_numeric(df_pos[_c], errors="coerce").apply(
+                                lambda v, f=_fmt: f.format(v) if pd.notna(v) else "—")
+                    st.dataframe(df_disp, hide_index=True, use_container_width=True)
 
-                    # Weights drift pie
                     fig_pie = go.Figure(go.Pie(
                         labels=df_pos["Ticker"],
                         values=df_pos["Val. actuelle"],
@@ -4168,20 +4243,21 @@ def page_portfolio_tracking(prices, meta):
                                 "Frais (MAD)":   round(fees, 0),
                                 "Action":        "🟢 Acheter" if qty_diff > 0 else "🔴 Vendre",
                             })
-
                     if rebal_rows:
                         df_rebal = pd.DataFrame(rebal_rows)
-                        st.dataframe(
-                            df_rebal.style.format({
-                                "Quantité curr":  "{:.4f}",
-                                "Quantité cible": "{:.4f}",
-                                "Δ Qté":          "{:+.4f}",
-                                "Prix (MAD)":     "{:,.2f}",
-                                "Δ Montant":      "{:+,.0f}",
-                                "Frais (MAD)":    "{:,.0f}",
-                            }),
-                            hide_index=True, use_container_width=True
-                        )
+                        df_rb = df_rebal.copy()
+                        for _c, _fmt in [
+                            ("Δ Qté",         "{:+.4f}"),
+                            ("Quantité curr",  "{:.4f}"),
+                            ("Quantité cible", "{:.4f}"),
+                            ("Prix (MAD)",     "{:,.2f}"),
+                            ("Δ Montant",      "{:+,.0f}"),
+                            ("Frais (MAD)",    "{:,.0f}"),
+                        ]:
+                            if _c in df_rb.columns and df_rb[_c].dtype != object:
+                                df_rb[_c] = pd.to_numeric(df_rb[_c], errors="coerce").apply(
+                                    lambda v, f=_fmt: f.format(v) if pd.notna(v) else "—")
+                        st.dataframe(df_rb, hide_index=True, use_container_width=True)
 
                         k_fee1, k_fee2, k_fee3 = st.columns(3)
                         k_fee1.metric("Frais rééquilibrage",
@@ -4250,39 +4326,40 @@ def page_portfolio_tracking(prices, meta):
 
         comp_rows = []
         for pf in portfolios:
-            snap = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
+            snap   = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
             masi_r = snap.get("masi20_ret")
             comp_rows.append({
-                "Portefeuille":    pf["name"],
-                "Méthode":         pf["method"],
-                "Rééquilibrage":   pf["rebalance"],
-                "NAV (MAD)":       snap["nav"],
-                "P&L (%)":         snap["pnl_pct"],
-                "MASI20 (%)":      masi_r if masi_r is not None else float("nan"),
-                "Alpha (%)":       round(snap["pnl_pct"] - masi_r, 4)
-                                   if masi_r is not None else float("nan"),
-                "Frais cumulés":   pf.get("total_fees_all_time", 0),
-                "Rééquilibrages":  pf.get("rebalance_count", 0),
-                "Créé le":         pf["created_at"][:10],
+                "Portefeuille":   pf["name"],
+                "Méthode":        pf["method"],
+                "Rééquilibrage":  pf["rebalance"],
+                "NAV (MAD)":      f"{snap['nav']:,.0f}",
+                "P&L (%)": f"{snap['pnl_pct']:+.3f}%",
+                "MASI20 (%)": f"{masi_r:+.3f}%" if masi_r is not None else "—",
+                "Alpha (%)": f"{snap['pnl_pct'] - masi_r:+.3f}%" if masi_r is not None else "—",
+                "Frais cumulés": f"{pf.get('total_fees_all_time', 0):,.0f}",
+                "Rééquilibrages": pf.get("rebalance_count", 0),
+                "Créé le": pf["created_at"][:10],
             })
 
-        df_comp = pd.DataFrame(comp_rows)
-        best_alpha = df_comp["Alpha (%)"].max() if not df_comp.empty else None
+        df_comp    = pd.DataFrame(comp_rows)
+        best_alpha = None
+        try:
+            _alphas = [float(str(r["Alpha (%)"]).replace("%","").replace("+",""))
+                       for r in comp_rows if r["Alpha (%)"] != "—"]
+            if _alphas:
+                best_alpha = max(_alphas)
+        except Exception:
+            pass
 
-        st.dataframe(
-            df_comp.style.format({
-                "NAV (MAD)":     "{:,.0f}",
-                "P&L (%)":       "{:+.3f}%",
-                "MASI20 (%)":    "{:+.3f}%",
-                "Alpha (%)":     "{:+.3f}%",
-                "Frais cumulés": "{:,.0f}",
-            }).background_gradient(subset=["Alpha (%)"], cmap="RdYlGn"),
-            hide_index=True, use_container_width=True
-        )
+        st.dataframe(df_comp, hide_index=True, use_container_width=True)
 
         if best_alpha is not None:
-            best_pf = comp_rows[df_comp["Alpha (%)"].idxmax()]["Portefeuille"]
+            best_pf = next(r["Portefeuille"] for r in comp_rows
+                           if str(r["Alpha (%)"]).replace("+","").replace("%","") == str(best_alpha) 
+                           or r["Alpha (%)"] == f"{best_alpha:+.3f}%")
             sign = "🟢" if best_alpha >= 0 else "🔴"
+            st.markdown(f"{sign} Meilleur alpha : **{best_pf}** avec **{best_alpha:+.3f}%** vs MASI20")
+
             st.markdown(
                 f"{sign} Meilleur alpha : **{best_pf}** avec "
                 f"**{best_alpha:+.3f}%** vs MASI20"
