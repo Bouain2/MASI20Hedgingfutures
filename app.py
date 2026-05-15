@@ -2840,22 +2840,32 @@ def _get_live_prices(tickers: list[str], sess: dict) -> dict[str, float]:
     return result
 
 
+def _is_year(v) -> bool:
+    """Return True if value looks like a calendar year (1990-2100)."""
+    try:
+        return 1990 <= float(v) <= 2100 and float(v) == int(float(v))
+    except Exception:
+        return False
+
+
 def _get_live_masi20(sess: dict, prices_df) -> float | None:
     """
-    Return best MASI20 spot value, in priority order:
-      1. st.session_state["masi20_live"]  — set after futures scrape button
-      2. Latest futures JSON (scraped via tab2)
-      3. prices_df["MASI20"] last non-null row (from MASI20.xlsx via load_all_data)
+    Return best MASI20 spot value:
+      1. session_state["masi20_live"]
+      2. Latest futures JSON
+      3. MASI20.xlsx last valid row
+    Rejects year values (e.g. 2026) at every level.
     """
-    # 1. Session state (set when futures scraper runs or refresh button clicked)
-    live_val = st.session_state.get("masi20_live")
-    if live_val:
+    def _valid(v) -> bool:
         try:
-            v = float(live_val)
-            if 500 < v < 5000:
-                return v
+            f = float(v)
+            return 1000 < f < 2000 and not _is_year(f)
         except Exception:
-            pass
+            return False
+
+    # 1. Session state
+    if _valid(st.session_state.get("masi20_live")):
+        return float(st.session_state["masi20_live"])
 
     # 2. Futures JSON
     for fname in ["futures_selenium.json", "futures_manual.json"]:
@@ -2866,36 +2876,24 @@ def _get_live_masi20(sess: dict, prices_df) -> float | None:
             entries = json.loads(lf.read_text())
             if not entries:
                 continue
-            last = entries[-1]
-            _, masi_df = _build_futures_tables(last)
+            _, masi_df = _build_futures_tables(entries[-1])
             if len(masi_df) > 0:
-                val_str = masi_df["Valeur"].iloc[0]
-                if val_str and val_str != "—":
-                    v = float(str(val_str).replace(" ", "").replace(",", "."))
-                    if 500 < v < 5000:
+                raw = masi_df["Valeur"].iloc[0]
+                if raw and raw != "—":
+                    v = float(str(raw).replace(" ", "").replace(",", "."))
+                    if _valid(v):
                         return v
-            # flat rows fallback
-            rows = last.get("rows", last.get("raw_rows", {}))
-            for k, v_str in rows.items():
-                if ("valeur" in k.lower() or "masi" in k.lower()) \
-                        and "future" not in k.lower():
-                    try:
-                        v = float(str(v_str).replace(" ", "").replace(",", "."))
-                        if 500 < v < 5000:
-                            return v
-                    except Exception:
-                        pass
         except Exception:
             pass
 
-    # 3. Loaded prices DataFrame (MASI20.xlsx last row)
+    # 3. Excel — skip any year values written by bad scrapes
     if prices_df is not None and "MASI20" in prices_df.columns:
         s = prices_df["MASI20"].dropna()
+        s = s[s.apply(_valid)]
         if len(s) > 0:
-            v = float(s.iloc[-1])
-            if 500 < v < 5000:
-                return v
+            return float(s.iloc[-1])
 
+    return None
 
 
 def _get_market_futures_prices() -> dict[str, float]:
