@@ -3643,31 +3643,63 @@ def _load_portfolios() -> list[dict]:
     return st.session_state.get("_portfolios_cache", [])
 
 
-def _save_portfolios(portfolios: list[dict]) -> None:
-    """Save portfolios to session_state + local file + GitHub (permanent)."""
+def _save_portfolios(portfolios: list[dict]) -> dict:
+    """
+    Save portfolios to all 3 layers. Returns a status dict so callers can show
+    exactly what happened — never silently swallows errors.
+    Status fields: session_state, local_file, github (each: True/False/error_msg)
+    """
     payload = json.dumps(portfolios, indent=2, default=str)
+    status  = {"session_state": False, "local_file": False, "github": False,
+               "github_error": None, "local_error": None}
 
-    # Always update session_state immediately
-    st.session_state["_portfolios_cache"] = portfolios
+    # 1. Session state — always works
+    try:
+        st.session_state["_portfolios_cache"] = portfolios
+        status["session_state"] = True
+    except Exception as e:
+        status["session_state"] = f"error: {e}"
 
-    # Local file
+    # 2. Local file
     try:
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         PORTFOLIOS_FILE.write_text(payload)
-    except Exception:
-        pass
+        status["local_file"] = True
+    except Exception as e:
+        status["local_error"] = str(e)[:100]
 
-    # GitHub API — the only layer that survives reboots
+    # 3. GitHub API
     headers = _gh_headers()
     repo    = _gh_repo()
-    if not (headers and repo):
-        return  # no secrets — local only
+    if not headers:
+        status["github_error"] = "GH_TOKEN secret not configured"
+        return status
+    if not repo:
+        status["github_error"] = "GH_REPO secret not configured"
+        return status
 
     try:
         import base64
         url      = f"https://api.github.com/repos/{repo}/contents/{_GH_PORTFOLIOS_PATH}"
         get_resp = requests.get(url, headers=headers, timeout=10)
-        sha      = get_resp.json().get("sha") if get_resp.status_code == 200 else None
+
+        if get_resp.status_code == 404:
+            sha = None   # file doesn't exist yet — create it
+        elif get_resp.status_code == 200:
+            sha = get_resp.json().get("sha")
+        elif get_resp.status_code == 401:
+            status["github_error"] = "401 Unauthorized — GH_TOKEN is invalid or expired"
+            return status
+        elif get_resp.status_code == 403:
+            status["github_error"] = (
+                f"403 Forbidden — token lacks 'repo' scope, or "
+                f"GH_REPO '{repo}' is wrong"
+            )
+            return status
+        else:
+            status["github_error"] = f"GET {get_resp.status_code}: {get_resp.text[:120]}"
+            return status
+
         body: dict = {
             "message": f"portfolios {datetime.now().strftime('%Y-%m-%d %H:%M')}",
             "content": base64.b64encode(payload.encode()).decode(),
@@ -3675,9 +3707,16 @@ def _save_portfolios(portfolios: list[dict]) -> None:
         }
         if sha:
             body["sha"] = sha
-        requests.put(url, headers=headers, json=body, timeout=15)
-    except Exception:
-        pass
+
+        put = requests.put(url, headers=headers, json=body, timeout=15)
+        if put.status_code in (200, 201):
+            status["github"] = True
+        else:
+            status["github_error"] = f"PUT {put.status_code}: {put.text[:200]}"
+    except Exception as e:
+        status["github_error"] = f"exception: {type(e).__name__}: {str(e)[:120]}"
+
+    return status
 
 
 def _compute_transaction_cost(amount_mad: float) -> dict:
@@ -3717,8 +3756,50 @@ def _snapshot_portfolio_nav(portfolio: dict, current_prices: dict[str, float],
 def page_portfolio_tracking(prices, meta):
     st.title("📊 Suivi de Portefeuilles — Backtesting & Tracking")
 
-    # ── Persistence status banner ─────────────────────────────────────────────
-    has_gh = bool(_gh_headers() and _gh_repo())
+    # ── Real-time persistence diagnostic ──────────────────────────────────────
+    headers = _gh_headers()
+    repo    = _gh_repo()
+
+    with st.expander("🔍 Diagnostic persistance GitHub (cliquez pour voir)",
+                     expanded=not bool(headers and repo)):
+        diag_col1, diag_col2 = st.columns(2)
+        with diag_col1:
+            st.markdown("**Secrets Streamlit**")
+            st.write({
+                "GH_TOKEN trouvé":      "✅" if headers else "❌ manquant",
+                "GH_REPO trouvé":       "✅" if repo    else "❌ manquant",
+                "Valeur GH_REPO":       repo or "—",
+            })
+        with diag_col2:
+            st.markdown("**Test de connexion GitHub**")
+            if headers and repo:
+                if st.button("🧪 Tester la lecture/écriture", key="diag_test"):
+                    test_status = _save_portfolios(
+                        st.session_state.get("_portfolios_cache", [])
+                    )
+                    st.write(test_status)
+                    if test_status.get("github") is True:
+                        st.success(
+                            "✅ Lecture & écriture GitHub OK. "
+                            "Les portefeuilles survivront aux redémarrages."
+                        )
+                    else:
+                        st.error(
+                            f"❌ Échec GitHub : "
+                            f"{test_status.get('github_error', 'inconnu')}"
+                        )
+            else:
+                st.warning(
+                    "Configurez GH_TOKEN et GH_REPO dans Streamlit Cloud → "
+                    "Settings → Secrets, format TOML :\n\n"
+                    "```toml\n"
+                    "GH_TOKEN = \"ghp_xxx\"\n"
+                    "GH_REPO = \"Bouain2/MASI20Hedgingfutures\"\n"
+                    "```"
+                )
+
+    # ── Persistence banner ────────────────────────────────────────────────────
+    has_gh = bool(headers and repo)
     if has_gh:
         st.success(
             "✅ **Persistance GitHub active** — vos portefeuilles sont sauvegardés "
@@ -3727,26 +3808,17 @@ def page_portfolio_tracking(prices, meta):
     else:
         st.error(
             "⚠️ **Secrets GitHub non configurés** — les portefeuilles seront perdus "
-            "à chaque redémarrage de l'application.\n\n"
-            "**Action requise :** dans Streamlit Cloud → Settings → Secrets, ajoutez :\n"
-            "```toml\n"
-            "GH_TOKEN = \"ghp_xxxxxxxxxxxxxxxxxxxx\"\n"
-            "GH_REPO  = \"Bouain2/MASI20Hedgingfutures\"\n"
-            "```\n"
-            "Générez le token sur github.com → Settings → Developer Settings → "
-            "Personal Access Tokens → Classic → cochez **repo**."
+            "à chaque redémarrage. Configurez `GH_TOKEN` et `GH_REPO` dans "
+            "Streamlit Cloud → Settings → Secrets."
         )
-        # Manual backup/restore as emergency fallback
-        with st.expander("💾 Sauvegarde / Restauration manuelle (solution temporaire)",
+        with st.expander("💾 Sauvegarde / Restauration manuelle",
                          expanded=True):
             st.markdown(
-                "Tant que les secrets ne sont pas configurés, utilisez ces boutons "
-                "pour exporter vos portefeuilles avant de fermer l'app, "
-                "et les réimporter à la prochaine ouverture."
+                "En attendant la configuration des secrets, exportez vos "
+                "portefeuilles avant chaque fermeture."
             )
             portfolios_tmp = st.session_state.get("_portfolios_cache", [])
 
-            # Export button
             if portfolios_tmp:
                 st.download_button(
                     "⬇️ Télécharger mes portefeuilles (JSON)",
