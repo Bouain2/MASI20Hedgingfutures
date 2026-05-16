@@ -13,6 +13,7 @@
 """
 
 import os, json, time, warnings, re, copy
+import requests
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
