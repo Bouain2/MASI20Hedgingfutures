@@ -1,1 +1,50 @@
-[]
+[
+  {
+    "name": "mcmc",
+    "created_at": "2026-05-16T17:10:17.337717",
+    "method": "Bayes + WAL",
+    "rebalance": "Jamais",
+    "initial_budget": 1195202.0,
+    "initial_nav": 1195202.0,
+    "total_fees_entry": 3944.17,
+    "masi20_at_creation": 1345.2,
+    "weights": {
+      "ATW": 0.5014721652961935,
+      "IAM": 0.19827562713264438,
+      "MSA": 0.14415408181598666,
+      "TGC": 0.11062213380009675,
+      "AKT": 0.0317279082265458,
+      "LHM": 0.013748083728532855
+    },
+    "holdings": {
+      "ATW": 874.9788830749505,
+      "IAM": 2547.8919051735384,
+      "MSA": 207.08322944066214,
+      "TGC": 171.4861161636099,
+      "AKT": 31.60104947348666,
+      "LHM": 9.128742871394403
+    },
+    "prices_at_creation": {
+      "ATW": 685.0,
+      "IAM": 93.01,
+      "MSA": 832.0,
+      "TGC": 771.0,
+      "AKT": 1200.0,
+      "LHM": 1800.0
+    },
+    "snapshots": [
+      {
+        "date": "2026-05-16T17:10:17",
+        "nav": 1195202.0,
+        "pnl_mad": 0.0,
+        "pnl_pct": 0.0,
+        "masi20_val": 1345.2,
+        "masi20_ret": 0.0,
+        "fees": 3944.17,
+        "event": "creation"
+      }
+    ],
+    "total_fees_all_time": 3944.17,
+    "rebalance_count": 0
+  }
+]
