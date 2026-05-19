@@ -6451,7 +6451,7 @@ Ou utilisez le **Scraper BVC** pour télécharger les données.
     elif page == "📐 Pricer Futures":
         page_pricer(prices, meta)
     elif page == "🎯 Tomorrow's Signal":      # ← ADD THESE 2 LINES
-    page_tomorrow_signal(prices, meta)  
+        page_tomorrow_signal(prices, meta)  
     elif page == "💧 Liquidité WAL":
         page_liquidity()
 
