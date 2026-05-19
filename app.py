@@ -5597,7 +5597,783 @@ F = (S − divAdjustment) × exp(r × T)
 > — soit ~0.001 pt d'écart, visible à 6 décimales. C'est mathématiquement correct.
 """)
 
+# ═════════════════════════════════════════════════════════════════════════════
+#  TOMORROW'S SIGNAL — ARIMA-GARCH + Kalman Filter + MCMC Portfolio Aggregation
+#  Add-on for MASI20 Hedge Platform v2.0
+#  Place this entire block ABOVE the `def main():` function.
+# ═════════════════════════════════════════════════════════════════════════════
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  Dependencies note:
+#    pip install statsmodels arch filterpy scipy
+#  Already pulled in by other parts of the app via scipy.
+#  If statsmodels / arch / filterpy not yet installed, the page will show
+#  a helpful message rather than crashing.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _arima_garch_next_day_proba(returns: pd.Series,
+                                 window: int = 250,
+                                 refit_every: int = 20) -> dict:
+    """
+    Rolling ARIMA(1,0,1)-GARCH(1,1) on a series of log returns.
+    Refits every `refit_every` days on a moving `window`-day sample.
+
+    Returns the next-day P(up) using:
+        z       = mu_hat / sigma_hat
+        P(up)   = Phi(z)        where Phi is the standard normal CDF.
+
+    Output dict:
+        proba     : float in [0, 1]                — P(up) for the very next day
+        mu        : float                          — conditional mean (decimal return)
+        sigma     : float                          — conditional vol (decimal)
+        z         : float                          — standardised mean
+        history   : list of {date, proba}          — full backtest series
+        n_valid   : int                            — number of valid forecasts
+    """
+    try:
+        from statsmodels.tsa.arima.model import ARIMA
+        from arch import arch_model
+        from scipy.stats import norm
+    except ImportError as e:
+        return {"error": f"Missing package: {e}",
+                "proba": None, "mu": None, "sigma": None,
+                "z": None, "history": [], "n_valid": 0}
+
+    ret = returns.dropna()
+    n   = len(ret)
+    if n < window + 30:
+        return {"error": f"Not enough data: have {n} days, need >={window+30}",
+                "proba": None, "mu": None, "sigma": None,
+                "z": None, "history": [], "n_valid": 0}
+
+    arima_fit, garch_fit = None, None
+    history_rows: list[dict] = []
+    last_mu, last_sigma, last_z, last_p = None, None, None, None
+
+    for t in range(window, n):
+        if (t - window) % refit_every == 0 or arima_fit is None:
+            try:
+                window_data = ret.iloc[t - window: t] * 100   # scale for GARCH stability
+                arima_fit = ARIMA(window_data, order=(1, 0, 1)).fit()
+                garch_fit = arch_model(arima_fit.resid, vol="GARCH",
+                                       p=1, q=1, rescale=False).fit(disp="off")
+            except Exception:
+                continue
+
+        try:
+            mu_fc    = float(arima_fit.forecast(steps=1).iloc[0]) / 100.0
+            sigma_fc = float(np.sqrt(
+                garch_fit.forecast(horizon=1, reindex=False).variance.iloc[-1, 0]
+            )) / 100.0
+            z_fc     = mu_fc / (sigma_fc + 1e-10)
+            p_fc     = float(norm.cdf(z_fc))
+            history_rows.append({
+                "date":  ret.index[t],
+                "proba": p_fc,
+                "mu":    mu_fc,
+                "sigma": sigma_fc,
+            })
+            last_mu, last_sigma, last_z, last_p = mu_fc, sigma_fc, z_fc, p_fc
+        except Exception:
+            continue
+
+    # One-step-ahead from the final fitted model (= signal for tomorrow)
+    try:
+        if arima_fit is not None and garch_fit is not None:
+            mu_fc    = float(arima_fit.forecast(steps=1).iloc[0]) / 100.0
+            sigma_fc = float(np.sqrt(
+                garch_fit.forecast(horizon=1, reindex=False).variance.iloc[-1, 0]
+            )) / 100.0
+            z_fc = mu_fc / (sigma_fc + 1e-10)
+            p_fc = float(norm.cdf(z_fc))
+            last_mu, last_sigma, last_z, last_p = mu_fc, sigma_fc, z_fc, p_fc
+    except Exception:
+        pass
+
+    return {
+        "proba":   last_p,
+        "mu":      last_mu,
+        "sigma":   last_sigma,
+        "z":       last_z,
+        "history": history_rows,
+        "n_valid": len(history_rows),
+        "error":   None,
+    }
+
+
+def _kalman_next_day_proba(prices: pd.Series) -> dict:
+    """
+    Two-dimensional Kalman filter on log-prices.
+        state = [level, velocity]
+        F     = [[1,1],[0,1]]
+        H     = [[1,0]]
+        Q     = small process noise on level, larger on velocity
+        R     = small measurement noise on log-price
+
+    Returns next-day P(up) = sigmoid(velocity / sqrt(P_velocity)).
+
+    Output dict:
+        proba         : float                 — P(up) for next day
+        velocity      : float                 — last log-price velocity
+        velocity_std  : float                 — posterior uncertainty
+        z             : float                 — standardised velocity
+        history       : list of {date, proba} — full path
+    """
+    try:
+        from filterpy.kalman import KalmanFilter
+    except ImportError:
+        return {"error": "filterpy not installed",
+                "proba": None, "velocity": None, "velocity_std": None,
+                "z": None, "history": []}
+
+    px = prices.dropna()
+    if len(px) < 30:
+        return {"error": f"Not enough data: {len(px)} days",
+                "proba": None, "velocity": None, "velocity_std": None,
+                "z": None, "history": []}
+
+    log_p = np.log(px.values)
+
+    kf      = KalmanFilter(dim_x=2, dim_z=1)
+    kf.x    = np.array([[log_p[0]], [0.0]])
+    kf.F    = np.array([[1.0, 1.0], [0.0, 1.0]])
+    kf.H    = np.array([[1.0, 0.0]])
+    kf.P   *= 0.1
+    kf.R    = 1e-4
+    kf.Q    = np.array([[1e-6, 0.0], [0.0, 1e-5]])
+
+    history_rows: list[dict] = []
+    last_v, last_std, last_z, last_p = None, None, None, None
+
+    for t in range(len(log_p)):
+        kf.predict()
+        kf.update(log_p[t])
+        v    = float(kf.x[1, 0])
+        vstd = float(np.sqrt(max(kf.P[1, 1], 1e-12)))
+        z    = v / (vstd + 1e-10)
+        p    = 1.0 / (1.0 + np.exp(-z))
+        history_rows.append({
+            "date":  px.index[t],
+            "proba": p,
+            "vel":   v,
+            "vstd":  vstd,
+        })
+        last_v, last_std, last_z, last_p = v, vstd, z, p
+
+    return {
+        "proba":        last_p,
+        "velocity":     last_v,
+        "velocity_std": last_std,
+        "z":            last_z,
+        "history":      history_rows,
+        "error":        None,
+    }
+
+
+def _portfolio_aggregated_signal(prices: pd.DataFrame,
+                                  weights: dict[str, float],
+                                  use_arima: bool = True,
+                                  use_kalman: bool = True,
+                                  arima_window: int = 250,
+                                  arima_refit_every: int = 20) -> dict:
+    """
+    Run ARIMA-GARCH and/or Kalman on each constituent of the portfolio (typically
+    the Bayesian MCMC sparse hedge) and aggregate the directional probabilities
+    using the portfolio weights.
+
+    This is a value-add over running the models on MASI20 directly:
+      • the MCMC portfolio already filtered out jumpy / illiquid stocks
+      • aggregating 8-12 independent models reduces idiosyncratic noise
+      • the signal directly reflects the hedge book the desk actually holds
+
+    Aggregation rule:
+        P_portfolio = Σᵢ wᵢ · Pᵢ
+    where Pᵢ is the per-stock ARIMA-GARCH (or Kalman) P(up) and wᵢ is the
+    MCMC weight, renormalised over stocks where the model could fit.
+
+    Returns dict with arima_proba, kalman_proba, combined_proba, and per-stock
+    detail rows.
+    """
+    if not weights:
+        return {"error": "No portfolio weights — run Bayesian MCMC first.",
+                "arima_proba": None, "kalman_proba": None,
+                "combined_proba": None, "stocks": []}
+
+    stock_rows = []
+    arima_num, arima_den = 0.0, 0.0
+    kalman_num, kalman_den = 0.0, 0.0
+
+    for ticker, w in weights.items():
+        if w <= 0 or ticker not in prices.columns:
+            continue
+        s = prices[ticker].dropna()
+        if len(s) < arima_window + 30:
+            stock_rows.append({
+                "Ticker": ticker, "Poids (%)": round(w * 100, 3),
+                "ARIMA-GARCH P(↑)": "—", "Kalman P(↑)": "—",
+                "Note": f"Données insuffisantes ({len(s)} jours)",
+            })
+            continue
+
+        ret_s = np.log(s / s.shift(1)).dropna()
+
+        p_arima = None
+        if use_arima:
+            res_a = _arima_garch_next_day_proba(
+                ret_s, window=arima_window, refit_every=arima_refit_every)
+            p_arima = res_a.get("proba")
+            if p_arima is not None and np.isfinite(p_arima):
+                arima_num += w * p_arima
+                arima_den += w
+
+        p_kalman = None
+        if use_kalman:
+            res_k = _kalman_next_day_proba(s)
+            p_kalman = res_k.get("proba")
+            if p_kalman is not None and np.isfinite(p_kalman):
+                kalman_num += w * p_kalman
+                kalman_den += w
+
+        stock_rows.append({
+            "Ticker":            ticker,
+            "Poids (%)":         round(w * 100, 3),
+            "ARIMA-GARCH P(↑)":  round(p_arima, 4) if p_arima is not None else "—",
+            "Kalman P(↑)":       round(p_kalman, 4) if p_kalman is not None else "—",
+            "Note":              "OK",
+        })
+
+    p_arima_agg  = (arima_num / arima_den)   if arima_den > 0 else None
+    p_kalman_agg = (kalman_num / kalman_den) if kalman_den > 0 else None
+
+    # Combined: average of the two aggregated signals (equal weight, both
+    # already calibrated to [0,1]).  If only one available, use it alone.
+    if p_arima_agg is not None and p_kalman_agg is not None:
+        p_combined = 0.5 * (p_arima_agg + p_kalman_agg)
+    elif p_arima_agg is not None:
+        p_combined = p_arima_agg
+    elif p_kalman_agg is not None:
+        p_combined = p_kalman_agg
+    else:
+        p_combined = None
+
+    return {
+        "arima_proba":    p_arima_agg,
+        "kalman_proba":   p_kalman_agg,
+        "combined_proba": p_combined,
+        "stocks":         stock_rows,
+        "error":          None,
+    }
+
+
+def page_tomorrow_signal(prices, meta):
+    """
+    Tomorrow's Signal page — ARIMA-GARCH + Kalman applied to MASI20 directly
+    and aggregated through the MCMC hedge portfolio.
+    """
+    st.title("🎯 Tomorrow's Signal — ARIMA-GARCH + Kalman Filter")
+    st.markdown(
+        "Probabilité directionnelle pour la prochaine séance MASI20. "
+        "Deux modèles classiques (ARIMA-GARCH et filtre de Kalman) appliqués "
+        "(a) directement sur l'indice MASI20 et (b) aux composants du portefeuille "
+        "MCMC, puis agrégés par les poids du portefeuille de couverture."
+    )
+
+    # ── Dependency check ────────────────────────────────────────────────────
+    missing = []
+    try:
+        import statsmodels  # noqa
+    except ImportError:
+        missing.append("statsmodels")
+    try:
+        import arch  # noqa
+    except ImportError:
+        missing.append("arch")
+    try:
+        import filterpy  # noqa
+    except ImportError:
+        missing.append("filterpy")
+
+    if missing:
+        st.error(
+            f"❌ Packages manquants: `{', '.join(missing)}`\n\n"
+            f"Installez via :\n```\npip install {' '.join(missing)}\n```"
+        )
+        return
+
+    # ── Data sanity ─────────────────────────────────────────────────────────
+    if prices is None or "MASI20" not in prices.columns:
+        st.error("❌ Pas de série MASI20. Ajoutez `MASI20.xlsx` dans `data/`.")
+        return
+
+    masi = prices["MASI20"].dropna()
+    if len(masi) < 280:
+        st.warning(
+            f"⚠️ Seulement {len(masi)} jours de données MASI20. "
+            f"L'ARIMA-GARCH nécessite ≥280 jours pour fonctionner."
+        )
+        return
+
+    # ── Parameters panel ────────────────────────────────────────────────────
+    col_params, col_main = st.columns([1, 3])
+
+    with col_params:
+        st.subheader("⚙️ Paramètres")
+        arima_window = st.number_input(
+            "Fenêtre ARIMA-GARCH (jours)", min_value=120, max_value=500,
+            value=250, step=10,
+            help="Taille de la fenêtre glissante pour le ré-ajustement."
+        )
+        arima_refit = st.number_input(
+            "Ré-ajustement tous les N jours", min_value=1, max_value=60,
+            value=20, step=1,
+            help="Plus petit = plus précis mais plus lent."
+        )
+        st.divider()
+
+        # Pick which signals to compute
+        st.markdown("**Signaux à calculer**")
+        do_index_arima  = st.checkbox("ARIMA-GARCH sur MASI20",   value=True)
+        do_index_kalman = st.checkbox("Kalman sur MASI20",          value=True)
+        do_portfolio    = st.checkbox(
+            "Agrégation portefeuille MCMC",
+            value=True,
+            help="Applique les deux modèles à chaque composant de la couverture "
+                 "MCMC puis les pondère par les poids du portefeuille."
+        )
+
+        st.divider()
+        compute_btn = st.button("🔄 Calculer le signal",
+                                 type="primary", use_container_width=True)
+
+    # ── Main area ───────────────────────────────────────────────────────────
+    with col_main:
+
+        # Load latest MCMC portfolio
+        latest    = load_latest()
+        mcmc_w    = latest["bayes"]["weights"] if latest else {}
+        lasso_w   = latest["lasso"]["weights"] if latest else {}
+
+        if do_portfolio and not mcmc_w:
+            st.info(
+                "ℹ️ Aucun portefeuille MCMC disponible. Lancez un rééquilibrage "
+                "dans l'onglet **⚙️ Rééquilibrage** pour générer les poids Bayes "
+                "qui seront utilisés ici."
+            )
+
+        if not compute_btn:
+            # Show last MASI20 stats while idle
+            st.subheader("📈 Aperçu MASI20 récent")
+            last_close = float(masi.iloc[-1])
+            log_rets   = np.log(masi / masi.shift(1)).dropna()
+            up_rate    = (log_rets > 0).mean() * 100
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Dernière clôture",    f"{last_close:,.2f}")
+            c2.metric("Jours de données",    f"{len(masi):,}")
+            c3.metric("Volatilité annualisée", f"{log_rets.std()*np.sqrt(252)*100:.2f}%")
+            c4.metric("Taux historique ↑",   f"{up_rate:.1f}%")
+
+            st.caption(
+                "ℹ️ Cliquez **Calculer le signal** pour exécuter les deux modèles. "
+                "Le ARIMA-GARCH glissant prend environ 30–60 secondes."
+            )
+            return
+
+        # ── Compute everything ───────────────────────────────────────────────
+        ret_masi = np.log(masi / masi.shift(1)).dropna()
+
+        # 1. ARIMA-GARCH on MASI20 index directly
+        res_arima_idx = None
+        if do_index_arima:
+            with st.spinner("ARIMA-GARCH glissant sur MASI20 (≈30-60s)…"):
+                res_arima_idx = _arima_garch_next_day_proba(
+                    ret_masi,
+                    window=int(arima_window),
+                    refit_every=int(arima_refit),
+                )
+            if res_arima_idx.get("error"):
+                st.error(f"ARIMA-GARCH error: {res_arima_idx['error']}")
+                res_arima_idx = None
+
+        # 2. Kalman on MASI20 index directly
+        res_kalman_idx = None
+        if do_index_kalman:
+            with st.spinner("Filtre de Kalman sur MASI20…"):
+                res_kalman_idx = _kalman_next_day_proba(masi)
+            if res_kalman_idx.get("error"):
+                st.error(f"Kalman error: {res_kalman_idx['error']}")
+                res_kalman_idx = None
+
+        # 3. Portfolio aggregation
+        res_portfolio = None
+        if do_portfolio and mcmc_w:
+            with st.spinner(
+                f"Application des modèles aux {len(mcmc_w)} composants MCMC…"
+            ):
+                res_portfolio = _portfolio_aggregated_signal(
+                    prices, mcmc_w,
+                    use_arima=do_index_arima,
+                    use_kalman=do_index_kalman,
+                    arima_window=int(arima_window),
+                    arima_refit_every=int(arima_refit),
+                )
+
+        # ── Headline KPI strip ───────────────────────────────────────────────
+        st.subheader("📊 Signal pour la prochaine séance")
+
+        # Combined headline number (50% index ARIMA + 50% index Kalman)
+        # Mirrors the meta-learner from the research notebooks.
+        idx_signals = []
+        if res_arima_idx  and res_arima_idx.get("proba")  is not None:
+            idx_signals.append(res_arima_idx["proba"])
+        if res_kalman_idx and res_kalman_idx.get("proba") is not None:
+            idx_signals.append(res_kalman_idx["proba"])
+        p_index_combined = float(np.mean(idx_signals)) if idx_signals else None
+
+        # Threshold = rolling base rate of up-days
+        recent_up_rate = float((ret_masi.iloc[-252:] > 0).mean()) \
+                         if len(ret_masi) >= 252 else 0.5
+
+        k1, k2, k3, k4 = st.columns(4)
+
+        if res_arima_idx and res_arima_idx.get("proba") is not None:
+            p = res_arima_idx["proba"]
+            k1.metric(
+                "ARIMA-GARCH P(↑)",
+                f"{p*100:.2f}%",
+                f"{'↑ Haussier' if p > recent_up_rate else '↓ Baissier'}",
+            )
+        else:
+            k1.metric("ARIMA-GARCH P(↑)", "—")
+
+        if res_kalman_idx and res_kalman_idx.get("proba") is not None:
+            p = res_kalman_idx["proba"]
+            k2.metric(
+                "Kalman P(↑)",
+                f"{p*100:.2f}%",
+                f"{'↑ Haussier' if p > recent_up_rate else '↓ Baissier'}",
+            )
+        else:
+            k2.metric("Kalman P(↑)", "—")
+
+        if p_index_combined is not None:
+            k3.metric(
+                "Index combiné (moy.)",
+                f"{p_index_combined*100:.2f}%",
+                f"{'↑' if p_index_combined > recent_up_rate else '↓'} "
+                f"vs seuil {recent_up_rate*100:.1f}%",
+            )
+        else:
+            k3.metric("Index combiné", "—")
+
+        if res_portfolio and res_portfolio.get("combined_proba") is not None:
+            p = res_portfolio["combined_proba"]
+            k4.metric(
+                "Portefeuille MCMC P(↑)",
+                f"{p*100:.2f}%",
+                f"{'↑' if p > recent_up_rate else '↓'} "
+                f"({len([r for r in res_portfolio['stocks'] if r['Note']=='OK'])} stocks)",
+            )
+        else:
+            k4.metric("Portefeuille MCMC", "—")
+
+        # ── Decision banner ──────────────────────────────────────────────────
+        # If both index models AND the portfolio model agree, the signal is strong.
+        votes = []
+        if p_index_combined is not None:
+            votes.append(("Index", p_index_combined > recent_up_rate))
+        if res_portfolio and res_portfolio.get("combined_proba") is not None:
+            votes.append(("Portfolio", res_portfolio["combined_proba"] > recent_up_rate))
+
+        if len(votes) >= 1:
+            up_votes = sum(1 for _, v in votes if v)
+            if up_votes == len(votes) and len(votes) >= 2:
+                st.success(
+                    f"✅ **Signal haussier confirmé** — les {len(votes)} approches "
+                    f"convergent vers une hausse (vs seuil {recent_up_rate*100:.1f}%)."
+                )
+            elif up_votes == 0 and len(votes) >= 2:
+                st.error(
+                    f"🔻 **Signal baissier confirmé** — les {len(votes)} approches "
+                    f"convergent vers une baisse (vs seuil {recent_up_rate*100:.1f}%)."
+                )
+            elif len(votes) >= 2:
+                st.warning(
+                    "⚠️ **Signaux divergents** — un modèle penche haussier, l'autre baissier. "
+                    "Position prudente recommandée (réduction de l'inventaire asymétrique)."
+                )
+            else:
+                tag = "haussier" if votes[0][1] else "baissier"
+                st.info(f"ℹ️ Signal {tag} ({votes[0][0]} uniquement disponible).")
+
+        st.divider()
+
+        # ── Model details ────────────────────────────────────────────────────
+        tab_idx, tab_pf, tab_hist = st.tabs([
+            "📐 Modèles sur MASI20",
+            "📊 Agrégation portefeuille MCMC",
+            "📜 Historique de probabilités",
+        ])
+
+        # ── Tab: Index models detail ─────────────────────────────────────────
+        with tab_idx:
+            cc1, cc2 = st.columns(2)
+
+            with cc1:
+                st.markdown("**ARIMA(1,0,1)-GARCH(1,1) sur MASI20**")
+                if res_arima_idx and res_arima_idx.get("proba") is not None:
+                    mu_pct    = res_arima_idx["mu"] * 100
+                    sigma_pct = res_arima_idx["sigma"] * 100
+                    st.markdown(f"""
+| Paramètre | Valeur |
+|---|---|
+| μ̂ (rendement attendu) | **{mu_pct:+.4f}%** |
+| σ̂ (volatilité conditionnelle) | **{sigma_pct:.4f}%** |
+| z = μ̂/σ̂ | **{res_arima_idx['z']:+.3f}** |
+| P(↑) = Φ(z) | **{res_arima_idx['proba']*100:.2f}%** |
+| Forecasts valides | {res_arima_idx['n_valid']} |
+| Fenêtre glissante | {arima_window} jours |
+| Ré-ajustement | tous les {arima_refit} jours |
+""")
+                else:
+                    st.info("Non calculé ou non disponible.")
+
+            with cc2:
+                st.markdown("**Filtre de Kalman 2D sur MASI20**")
+                if res_kalman_idx and res_kalman_idx.get("proba") is not None:
+                    st.markdown(f"""
+| Paramètre | Valeur |
+|---|---|
+| vélocité log-prix | **{res_kalman_idx['velocity']*100:+.5f}%** |
+| std postérieur | **{res_kalman_idx['velocity_std']*100:.5f}%** |
+| z = v / σ_v | **{res_kalman_idx['z']:+.3f}** |
+| P(↑) = sigmoid(z) | **{res_kalman_idx['proba']*100:.2f}%** |
+| Observations | {len(masi)} jours |
+""")
+                else:
+                    st.info("Non calculé ou non disponible.")
+
+            # ── Combined-probability plot vs realised direction ──────────────
+            if res_arima_idx and res_arima_idx.get("history"):
+                st.divider()
+                st.markdown("**Historique des probabilités ARIMA-GARCH**")
+                hist_df = pd.DataFrame(res_arima_idx["history"])
+                hist_df["date"] = pd.to_datetime(hist_df["date"])
+
+                # Tag realised direction for the same days
+                realised = (masi / masi.shift(1)).reindex(hist_df["date"]) - 1
+                hist_df["realised_up"] = (realised.values > 0).astype(float)
+
+                # Last 100 days only
+                tail = hist_df.tail(100)
+                fig_h = go.Figure()
+                fig_h.add_trace(go.Scatter(
+                    x=tail["date"], y=tail["proba"] * 100,
+                    name="P(↑) prédite", mode="lines",
+                    line=dict(color="#C8A951", width=2),
+                ))
+                fig_h.add_trace(go.Scatter(
+                    x=tail["date"], y=tail["realised_up"] * 100,
+                    name="Réalisé (1=↑, 0=↓)", mode="markers",
+                    marker=dict(
+                        color=["#22c55e" if v > 0.5 else "#ef4444"
+                               for v in tail["realised_up"]],
+                        size=6, opacity=0.7,
+                    ),
+                ))
+                fig_h.add_hline(y=50, line_dash="dash", line_color="#666",
+                                annotation_text="Seuil 50%")
+                fig_h.update_layout(
+                    template="plotly_dark", height=320,
+                    yaxis_title="P(↑) %", xaxis_title="",
+                    legend=dict(orientation="h", y=-0.25),
+                    margin=dict(t=10, b=50),
+                )
+                st.plotly_chart(fig_h, use_container_width=True)
+
+                # Honest backtest score on the historical window
+                n_pred   = len(hist_df)
+                n_up     = int(hist_df["realised_up"].sum())
+                base_rt  = n_up / n_pred if n_pred else 0.5
+                hist_df["pred_up"] = (hist_df["proba"] > base_rt).astype(int)
+                hits     = (hist_df["pred_up"] == hist_df["realised_up"]).sum()
+                accuracy = hits / n_pred if n_pred else 0.0
+                st.caption(
+                    f"📊 Hit-rate historique ARIMA-GARCH (sur {n_pred} prévisions, "
+                    f"seuil = {base_rt*100:.1f}% taux de hausse) : **{accuracy*100:.1f}%**"
+                )
+
+        # ── Tab: Portfolio aggregation ───────────────────────────────────────
+        with tab_pf:
+            if not res_portfolio:
+                st.info(
+                    "Sélectionnez **Agrégation portefeuille MCMC** dans les paramètres "
+                    "et lancez un rééquilibrage Bayes au préalable."
+                )
+            else:
+                stocks = res_portfolio.get("stocks", [])
+                if not stocks:
+                    st.warning("Aucun composant analysé.")
+                else:
+                    st.markdown(
+                        f"**Composants MCMC analysés : {len(stocks)}** — "
+                        "les modèles sont appliqués à chaque action puis agrégés "
+                        "par les poids du portefeuille de couverture."
+                    )
+
+                    df_stocks = pd.DataFrame(stocks)
+                    df_stocks["Société"] = df_stocks["Ticker"].map(TICKER_NAMES)
+                    df_stocks = df_stocks[
+                        ["Ticker", "Société", "Poids (%)",
+                         "ARIMA-GARCH P(↑)", "Kalman P(↑)", "Note"]
+                    ]
+                    st.dataframe(df_stocks, hide_index=True, use_container_width=True)
+
+                    cc1, cc2, cc3 = st.columns(3)
+                    if res_portfolio.get("arima_proba") is not None:
+                        p = res_portfolio["arima_proba"] * 100
+                        cc1.metric("ARIMA-GARCH (pondéré)", f"{p:.2f}%")
+                    if res_portfolio.get("kalman_proba") is not None:
+                        p = res_portfolio["kalman_proba"] * 100
+                        cc2.metric("Kalman (pondéré)", f"{p:.2f}%")
+                    if res_portfolio.get("combined_proba") is not None:
+                        p = res_portfolio["combined_proba"] * 100
+                        cc3.metric("Combiné (moy.)", f"{p:.2f}%")
+
+                    st.caption(
+                        "ℹ️ L'agrégation par les poids du portefeuille MCMC bénéficie de deux "
+                        "avantages : les pré-filtres BNS / Amihud du MCMC ont déjà retiré les "
+                        "actions illiquides ou erratiques, et la combinaison de 8–12 modèles "
+                        "indépendants réduit le bruit idiosyncratique par rapport à un seul "
+                        "modèle sur l'indice."
+                    )
+
+        # ── Tab: History plots ───────────────────────────────────────────────
+        with tab_hist:
+            st.markdown("**Comparaison ARIMA-GARCH vs Kalman sur les 200 derniers jours**")
+
+            if (res_arima_idx and res_arima_idx.get("history")) and \
+               (res_kalman_idx and res_kalman_idx.get("history")):
+
+                arima_df  = pd.DataFrame(res_arima_idx["history"])
+                arima_df["date"] = pd.to_datetime(arima_df["date"])
+                kalman_df = pd.DataFrame(res_kalman_idx["history"])
+                kalman_df["date"] = pd.to_datetime(kalman_df["date"])
+
+                merged = arima_df[["date", "proba"]].rename(
+                    columns={"proba": "p_arima"}
+                ).merge(
+                    kalman_df[["date", "proba"]].rename(columns={"proba": "p_kalman"}),
+                    on="date", how="inner"
+                )
+                merged = merged.tail(200)
+
+                fig_c = go.Figure()
+                fig_c.add_trace(go.Scatter(
+                    x=merged["date"], y=merged["p_arima"] * 100,
+                    name="ARIMA-GARCH", mode="lines",
+                    line=dict(color="#2196F3", width=1.8),
+                ))
+                fig_c.add_trace(go.Scatter(
+                    x=merged["date"], y=merged["p_kalman"] * 100,
+                    name="Kalman", mode="lines",
+                    line=dict(color="#FF5722", width=1.8),
+                ))
+                fig_c.add_hline(y=50, line_dash="dot", line_color="#666")
+                fig_c.update_layout(
+                    template="plotly_dark", height=380,
+                    yaxis_title="P(↑) %", xaxis_title="",
+                    legend=dict(orientation="h", y=-0.2),
+                    margin=dict(t=10, b=50),
+                )
+                st.plotly_chart(fig_c, use_container_width=True)
+
+                # Correlation between the two signals
+                corr = float(merged[["p_arima", "p_kalman"]].corr().iloc[0, 1])
+                st.caption(
+                    f"📊 Corrélation des deux signaux sur la fenêtre affichée : **{corr:+.3f}**. "
+                    "Une faible corrélation est bénéfique : les modèles capturent des aspects "
+                    "différents du marché et leur moyenne est plus stable que chacun seul."
+                )
+            else:
+                st.info("Les deux modèles doivent être calculés pour afficher la comparaison.")
+
+        # ── Methodology expander ─────────────────────────────────────────────
+        with st.expander("📖 Méthodologie & formules"):
+            st.markdown(r"""
+**1. ARIMA(1,0,1)-GARCH(1,1) glissant**
+
+Sur une fenêtre mobile de $W$ jours (par défaut 250), ré-ajustée tous les $N$ jours :
+
+$$
+r_t = \phi_1 r_{t-1} + \theta_1 \varepsilon_{t-1} + \varepsilon_t, \qquad
+h_t = \gamma_0 + \delta_1 h_{t-1} + \gamma_1 u_{t-1}^2
+$$
+
+La probabilité directionnelle du jour suivant est obtenue via :
+
+$$
+P(\text{↑}) = \Phi\!\left(\dfrac{\hat{\mu}_{t+1}}{\hat{\sigma}_{t+1}}\right)
+$$
+
+où $\Phi$ est la fonction de répartition normale standard.
+
+**2. Filtre de Kalman 2D sur log-prix**
+
+État latent $\theta_t = (\ell_t, v_t)^\top$ avec $\ell_t$ le niveau log-prix et
+$v_t$ la vélocité.  Équations :
+
+$$
+\theta_t = F\,\theta_{t-1} + w_t, \qquad
+y_t = H^\top \theta_t + v_t
+$$
+
+avec $F=\begin{pmatrix}1&1\\0&1\end{pmatrix}$, $H=(1,0)^\top$ et bruits gaussiens.
+
+Probabilité directionnelle :
+
+$$
+P(\text{↑}) = \sigma\!\left(\dfrac{\hat{v}_t}{\sqrt{P_{v,t}}}\right)
+$$
+
+où $\sigma$ est la fonction sigmoïde.
+
+**3. Agrégation portefeuille MCMC**
+
+Plutôt que d'appliquer les modèles uniquement sur la série MASI20, on les exécute
+sur chaque composant du portefeuille MCMC (pré-filtré pour la liquidité et les
+sauts BNS) puis on agrège :
+
+$$
+P_\text{ptf}(\text{↑}) = \sum_i w_i \cdot P_i(\text{↑})
+$$
+
+Cela apporte deux avantages :
+
+- **Diversification du modèle** : la moyenne de 8–12 modèles indépendants réduit
+  la variance des prédictions.
+- **Cohérence avec le book de couverture** : le signal reflète directement le
+  portefeuille que la table tient effectivement.
+
+**4. Décision combinée**
+
+Lorsque les deux approches (modèles sur l'indice + agrégation portefeuille)
+convergent vers le même côté du seuil (taux de hausse historique sur 252 jours),
+le signal est considéré comme robuste.  Sinon, recommandation de prudence.
+
+**5. Limites honnêtes**
+
+- Le marché MASI20 a un horizon de prévisibilité limité (≈53–55 % de précision
+  directionnelle dans les régimes baissiers, autour du hasard dans les régimes
+  haussiers — c'est la limite de prévisibilité d'un marché frontière).
+- Le P(↑) ne doit jamais être interprété comme une certitude, mais comme un
+  ajustement d'asymétrie pour les quotes (skew) du market making.
+- En présence de signaux divergents, la position prudente est de réduire
+  l'inventaire asymétrique plutôt que de prendre une position directionnelle
+  forte.
+""")
+          
 def main():
     st.set_page_config(
         page_title="MASI20 Hedge Platform",
@@ -5631,6 +6407,7 @@ def main():
             "🛡️ Calculateur Couverture",
             "📂 Suivi Portefeuilles",
             "📐 Pricer Futures",
+            "🎯 Tomorrow's Signal",
             "💧 Liquidité WAL",
         ])
         st.divider()
@@ -5673,6 +6450,8 @@ Ou utilisez le **Scraper BVC** pour télécharger les données.
         page_portfolio_tracking(prices, meta)
     elif page == "📐 Pricer Futures":
         page_pricer(prices, meta)
+    elif page == "🎯 Tomorrow's Signal":      # ← ADD THESE 2 LINES
+    page_tomorrow_signal(prices, meta)  
     elif page == "💧 Liquidité WAL":
         page_liquidity()
 
