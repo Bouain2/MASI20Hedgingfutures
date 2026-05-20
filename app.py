@@ -13,6 +13,7 @@
 """
 
 import os, json, time, warnings, re, copy
+import requests
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -45,8 +46,8 @@ MOROCCO_HOLIDAYS: set = {
     date(2026, 5, 1),  date(2026, 5, 3),   # Scrape guard: fête du travail + férié
 }
 
-LIVE_DATA_DIR = Path("live_data")   # live (intraday) data stored separately
-LIVE_DATA_DIR.mkdir(exist_ok=True)
+LIVE_DATA_DIR = None  # set after _APP_DIR below
+# LIVE_DATA_DIR.mkdir called after _APP_DIR is set
 
 
 def bvc_session_status() -> dict:
@@ -85,15 +86,72 @@ def last_trading_day(from_date=None) -> date:
 # ─────────────────────────────────────────────────────────────────────────────
 #  PATHS
 # ─────────────────────────────────────────────────────────────────────────────
-DATA_DIR    = Path("data")
-RESULTS_DIR = Path("results")
-LOG_DIR     = Path("logs")
+# Paths relative to this file — works on Streamlit Cloud and local
+_APP_DIR    = Path(__file__).resolve().parent
+DATA_DIR    = _APP_DIR / "data"
+RESULTS_DIR = _APP_DIR / "results"
+LOG_DIR     = _APP_DIR / "logs"
 for _d in [DATA_DIR, RESULTS_DIR, LOG_DIR]:
     _d.mkdir(exist_ok=True)
+LIVE_DATA_DIR = _APP_DIR / "live_data"
+LIVE_DATA_DIR.mkdir(exist_ok=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  TICKERS  (all use identical column format)
 # ─────────────────────────────────────────────────────────────────────────────
+# ── Cloud/local Selenium helper ───────────────────────────────────────────────
+import os as _os
+
+def _get_chrome_service():
+    """
+    Return a Selenium Service for Chrome/Chromium that works on:
+      - Streamlit Cloud (system chromium at /usr/bin/chromium-browser)
+      - Local Windows/Mac (ChromeDriverManager auto-download)
+    """
+    from selenium.webdriver.chrome.service import Service as _Svc
+
+    # Streamlit Cloud / Linux: use system chromedriver
+    for _path in ["/usr/bin/chromedriver",
+                  "/usr/lib/chromium-browser/chromedriver",
+                  "/usr/lib/chromium/chromedriver"]:
+        if _os.path.exists(_path):
+            return _Svc(_path)
+
+    # Local: use webdriver-manager
+    try:
+        from webdriver_manager.chrome import ChromeDriverManager as _CDM
+        return _Svc(_CDM().install())
+    except Exception:
+        return _Svc()   # let Selenium find it on PATH
+
+
+def _get_chrome_opts(headless: bool = True):
+    """Return Chrome Options that work on both Cloud and local."""
+    from selenium.webdriver.chrome.options import Options as _Opts
+    opts = _Opts()
+    if headless:
+        opts.add_argument("--headless=new")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--window-size=1920,1080")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    # Streamlit Cloud uses system chromium binary
+    for _bin in ["/usr/bin/chromium-browser",
+                 "/usr/bin/chromium",
+                 "/usr/bin/google-chrome"]:
+        if _os.path.exists(_bin):
+            opts.binary_location = _bin
+            break
+    opts.add_argument(
+        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+    return opts
+
+
 TICKERS = ["ATW","IAM","BCP","LHM","MSA","ADH","AKT","ADI","CFG",
            "JET","CDM","CSR","TGC","BOA","CMA","CMG","LBV","RDS","SID","TQM"]
 
@@ -124,24 +182,48 @@ SECTORS = {
 #  EXCEL COLUMNS  (unified single format — same as ATW.xlsx)
 # ─────────────────────────────────────────────────────────────────────────────
 COL_DATE   = "Séance"
-COL_OPEN   = "Ouverture"
-COL_CLOSE  = "Dernier Cours"
-COL_HIGH   = "+haut du jour"
-COL_LOW    = "+bas du jour"
-COL_QTY    = "Nombre de titres échangés"
-COL_VOL    = "Volume des échanges"
-COL_NTRANS = "Nombre de contrats"
-COL_CAP    = "Capitalisation"
-COL_ADJ    = "Cours ajusté"
 COL_INST   = "Instrument"
 COL_TICK   = "Ticker"
+COL_OPEN   = "Ouverture"
+COL_CLOSE  = "Dernier Cours"
+COL_HIGH   = "+haut du jour"        # NOT "Plus haut du jour"
+COL_LOW    = "+bas du jour"         # NOT "Plus bas du jour"
+COL_QTY    = "Nombre de titres échangés"
+COL_VOL    = "Volume des échanges"
+COL_NTRANS = "Nombre de contrats"   # NOT "Nombre de transactions"
+COL_CAP    = "Capitalisation"
+COL_ADJ    = "Cours ajusté"
 
-ALL_COLS   = [COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
-              COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS,
-              COL_CAP, COL_ADJ]
+ALL_COLS = [
+    COL_DATE, COL_INST, COL_TICK, COL_OPEN, COL_CLOSE,
+    COL_HIGH, COL_LOW, COL_QTY, COL_VOL, COL_NTRANS, COL_CAP, COL_ADJ
+]
 
 FEES = dict(intermediation=0.002, sbvc=0.001, tva=0.0003,
             one_way=0.0033, round_trip=0.0066)
+
+class _NpEncoder(json.JSONEncoder):
+    """JSON encoder that handles numpy types produced by the optimisers."""
+    def default(self, obj):
+        if isinstance(obj, np.integer):  return int(obj)
+        if isinstance(obj, np.floating): return float(obj)
+        if isinstance(obj, np.bool_):    return bool(obj)
+        if isinstance(obj, np.ndarray):  return obj.tolist()
+        return super().default(obj)
+
+
+def _np_safe(obj):
+    """Recursively convert numpy scalars/arrays in a dict/list to Python natives."""
+    if isinstance(obj, dict):
+        return {k: _np_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_np_safe(v) for v in obj]
+    if isinstance(obj, np.integer):  return int(obj)
+    if isinstance(obj, np.floating): return float(obj)
+    if isinstance(obj, np.bool_):    return bool(obj)
+    if isinstance(obj, np.ndarray):  return obj.tolist()
+    return obj
+
 
 LIQ_MEASURE     = "Amihud"
 LIQ_TARGET_FRAC = 0.50
@@ -149,6 +231,8 @@ LIQ_PREFILTER   = 0.05
 N_ASSETS        = 10
 N_MCMC          = 600
 MCMC_BURNIN     = 150
+VOL_MAX_DEFAULT = 0.20   # 20% annualised — default volatility ceiling
+JUMP_WORST_FRAC = 0.20   # exclude worst 20% most-jumpy stocks by BNS score
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  ══ 1.  DATA LOADING  ══════════════════════════════════════════════════════
@@ -502,26 +586,15 @@ def scrape_bvc_ticker(ticker: str) -> dict:
     # ── 3. Selenium on French URL (reliable fallback) ─────────────────────────
     try:
         from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
+        # Options replaced by _get_chrome_opts()
+        # Service replaced by _get_chrome_service()
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
-        from webdriver_manager.chrome import ChromeDriverManager
+        # ChromeDriverManager replaced by _get_chrome_service()
 
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--window-size=1920,1080")
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        opts.add_experimental_option("useAutomationExtension", False)
-        opts.add_argument(f"user-agent={UA}")
-
-        driver = webdriver.Chrome(
-            service=Service(ChromeDriverManager().install()), options=opts)
+        opts   = _get_chrome_opts(headless=True)
+        driver = webdriver.Chrome(service=_get_chrome_service(), options=opts)
         driver.execute_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         driver.get(url_fr)
@@ -681,21 +754,16 @@ def scrape_masi20_index() -> dict:
     # ── Fallback: Selenium (for JS-rendered variant) ──────────────────────────
     try:
         from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
+        # Options replaced by _get_chrome_opts()
+        # Service replaced by _get_chrome_service()
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
-        from webdriver_manager.chrome import ChromeDriverManager
+        # ChromeDriverManager replaced by _get_chrome_service()
 
-        opts = Options()
-        for arg in ["--headless=new","--no-sandbox","--disable-dev-shm-usage",
-                    "--disable-gpu","--window-size=1920,1080"]:
-            opts.add_argument(arg)
-        opts.add_argument(f"user-agent={UA}")
-
+        opts = _get_chrome_opts(headless=True)
         driver = webdriver.Chrome(
-            service=Service(ChromeDriverManager().install()), options=opts)
+            service=_get_chrome_service(), options=opts)
         driver.get(MASI20_INDEX_URL)
         try:
             WebDriverWait(driver, 20).until(
@@ -859,8 +927,8 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
                             target_date: date, data_dir: Path) -> str:
     """
     Append (or upsert) one scraped row into <ticker>.xlsx.
-    ONLY called when market is CLOSED (captures official closing price).
-    Always enforces the exact ALL_COLS column schema — never adds extra columns.
+    Writes ALL available fields from the scrape — open, high, low, volume,
+    qty, n_trans, capitalisation, price.  Never silently drops columns.
     """
     if not is_valid_trading_day(target_date):
         return (f"⛔ {ticker}: {target_date.strftime('%d/%m/%Y')} est un jour "
@@ -870,44 +938,71 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
     if scrape.get("price") is None:
         return f"❌ {ticker}: pas de prix — {scrape.get('error','?')[:80]}"
 
-    path      = data_dir / f"{ticker}.xlsx"
-    inst_name = TICKER_NAMES.get(ticker, ticker)
+    path        = data_dir / f"{ticker}.xlsx"
+    inst_name   = TICKER_NAMES.get(ticker, ticker)
     is_backfill = scrape.get("_is_backfill", False)
 
-    # Check if we have a full session (not just price + cap)
-    has_session = not is_backfill and any(
-        scrape.get(k) is not None
-        for k in ("open", "high", "low", "volume_mad", "qty_traded")
-    )
-
+    # Build the new row — write EVERY field the scraper returned, no suppression
     new_row = {
         COL_DATE:   target_date.strftime("%d/%m/%Y"),
         COL_INST:   inst_name,
         COL_TICK:   ticker,
-        COL_OPEN:   scrape.get("open")         if has_session else None,
-        COL_CLOSE:  scrape.get("price"),
-        COL_HIGH:   scrape.get("high")         if has_session else None,
-        COL_LOW:    scrape.get("low")          if has_session else None,
-        COL_QTY:    scrape.get("qty_traded")   if has_session else None,
-        COL_VOL:    scrape.get("volume_mad")   if has_session else None,
-        COL_NTRANS: scrape.get("n_trans")      if has_session else None,
-        COL_CAP:    scrape.get("capitalisation"),
-        COL_ADJ:    scrape.get("price"),
+        COL_OPEN:   scrape.get("open"),
+        COL_CLOSE:  scrape.get("price"),      # Dernier Cours = today's closing price
+        COL_HIGH:   scrape.get("high"),       # +haut du jour ← BVC "Plus haut"
+        COL_LOW:    scrape.get("low"),        # +bas du jour  ← BVC "Plus bas"
+        COL_QTY:    scrape.get("qty_traded") or scrape.get("qty"),
+        COL_VOL:    scrape.get("volume_mad") or scrape.get("vol"),
+        COL_NTRANS: scrape.get("n_trans")    or scrape.get("ntrans"),
+        COL_CAP:    scrape.get("capitalisation") or scrape.get("cap"),
+        COL_ADJ:    scrape.get("price"),      # Cours ajusté = same as close
     }
 
+    # Determine completeness for the status tag only
+    has_session = any(
+        scrape.get(k) is not None
+        for k in ("open", "high", "low", "volume_mad", "qty_traded")
+    )
+    tag = "(backfill)" if is_backfill else ("(complet)" if has_session else "(prix seul)")
+
     def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
-        """Normalise columns to ALL_COLS schema — remove extras, add missing."""
+        """
+        Enforce exact ALL_COLS schema:
+        - Rename legacy/wrong column names to canonical names
+        - Drop unrecognised columns (e.g. Variation added by old scraper)
+        - Remove duplicate header rows
+        - Add missing columns as NaN
+        - Convert numerics
+        """
         df.columns = [str(c).strip() for c in df.columns]
-        # Drop unnamed / numeric index columns
-        df = df.loc[:, ~df.columns.str.match(r'^\d+\.?\d*$|^nan$|^None$')]
-        # Keep only recognised columns in ALL_COLS order
-        keep = [c for c in ALL_COLS if c in df.columns]
-        df = df[keep]
-        # Add any missing cols as None
+
+        # Rename any wrong column names back to original schema
+        legacy_rename = {
+            "Plus haut du jour":      "+haut du jour",
+            "Plus bas du jour":       "+bas du jour",
+            "Nombre de transactions": "Nombre de contrats",
+            "+Haut du jour":          "+haut du jour",
+            "+Bas du jour":           "+bas du jour",
+        }
+        df = df.rename(columns=legacy_rename)
+
+        # Drop columns not in schema
+        df = df.loc[:, [c for c in df.columns if c in ALL_COLS]]
+
+        # Drop duplicate header rows
+        date_col = COL_DATE if COL_DATE in df.columns else df.columns[0]
+        df = df[df[date_col].astype(str).str.strip() != date_col]
+        df = df[df[date_col].astype(str).str.strip() != "Séance"]
+
+        # Add missing columns
         for col in ALL_COLS:
             if col not in df.columns:
                 df[col] = None
-        return df[ALL_COLS]
+
+        df = df[ALL_COLS]
+        for col in ALL_COLS[3:]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        return df
 
     if path.exists():
         try:
@@ -920,19 +1015,18 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
         mask = df["_dt"].dt.date == target_date
 
         if mask.any():
-            # Upsert: only overwrite None values or update with better data
-            field_map = {COL_CLOSE: scrape.get("price"),
-                         COL_ADJ:   scrape.get("price"),
-                         COL_CAP:   scrape.get("capitalisation")}
-            if has_session:
-                field_map.update({
-                    COL_OPEN:   scrape.get("open"),
-                    COL_HIGH:   scrape.get("high"),
-                    COL_LOW:    scrape.get("low"),
-                    COL_VOL:    scrape.get("volume_mad"),
-                    COL_QTY:    scrape.get("qty_traded"),
-                    COL_NTRANS: scrape.get("n_trans"),
-                })
+            # Upsert: write every non-None scraped value into the existing row
+            field_map = {
+                COL_OPEN:   scrape.get("open"),
+                COL_CLOSE:  scrape.get("price"),
+                COL_HIGH:   scrape.get("high"),
+                COL_LOW:    scrape.get("low"),
+                COL_QTY:    scrape.get("qty_traded"),
+                COL_VOL:    scrape.get("volume_mad"),
+                COL_NTRANS: scrape.get("n_trans"),
+                COL_CAP:    scrape.get("capitalisation"),
+                COL_ADJ:    scrape.get("price"),
+            }
             for col, val in field_map.items():
                 if val is not None and col in df.columns:
                     df.loc[mask, col] = val
@@ -941,24 +1035,23 @@ def append_scrape_to_excel(ticker: str, scrape: dict,
                 df[ALL_COLS].to_excel(path, index=False)
             except PermissionError:
                 return f"🔒 {ticker}: verrouillé — fermez {path.name}"
-            tag = "(backfill)" if is_backfill else ("(complet)" if has_session else "(prix seul)")
             return f"✅ {ticker}: updated {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
         else:
             df = df.drop(columns=["_dt"])
-            combined = pd.concat([pd.DataFrame([new_row], columns=ALL_COLS), df],
-                                  ignore_index=True)
+            combined = pd.concat(
+                [pd.DataFrame([new_row], columns=ALL_COLS), df],
+                ignore_index=True
+            )
             try:
                 combined[ALL_COLS].to_excel(path, index=False)
             except PermissionError:
                 return f"🔒 {ticker}: verrouillé — fermez {path.name}"
-            tag = "(backfill)" if is_backfill else ("(complet)" if has_session else "(prix seul)")
             return f"✅ {ticker}: added {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
     else:
         try:
             pd.DataFrame([new_row], columns=ALL_COLS).to_excel(path, index=False)
         except PermissionError:
             return f"🔒 {ticker}: verrouillé — fermez {path.name}"
-        tag = "(complet)" if has_session else "(prix seul)"
         return f"✅ {ticker}: created {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
 
 
@@ -985,27 +1078,21 @@ def scrape_futures_selenium() -> dict:
 
     try:
         from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
+        # Options replaced by _get_chrome_opts()
+        # Service replaced by _get_chrome_service()
         from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.common.by import By
-        from webdriver_manager.chrome import ChromeDriverManager
+        # ChromeDriverManager replaced by _get_chrome_service()
 
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--window-size=1920,1080")
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        opts.add_argument(
-            "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        )
+        opts = _get_chrome_opts(headless=True)
+        # Remove experimental options not supported on all Chrome versions
+        try:
+            opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+        except Exception:
+            pass
 
-        service = Service(ChromeDriverManager().install())
+        service = _get_chrome_service()
         driver  = webdriver.Chrome(service=service, options=opts)
         driver.execute_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
@@ -1333,29 +1420,414 @@ def compute_liquidity(prices: pd.DataFrame, volumes: pd.DataFrame,
 #  ══ 4.  OPTIMISATION  ═══════════════════════════════════════════════════════
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _eligible(r_stocks, liq_df, measure, prefilter):
-    if liq_df is None or measure not in liq_df.columns:
-        return r_stocks.columns.tolist(), None
-    eligible = [t for t in r_stocks.columns
-                if t in liq_df.index and liq_df.loc[t, measure] >= prefilter]
-    if len(eligible) < 3:
-        eligible = (liq_df[measure].nlargest(max(len(liq_df)//2, 3))
-                    .index.tolist())
-        eligible = [t for t in eligible if t in r_stocks.columns]
-    l_arr = np.array([liq_df.loc[t, measure] if t in liq_df.index else 0.0
-                      for t in eligible])
+# ── 4a. BNS jump scores (Barndorff-Nielsen & Shephard relative ranking) ──────
+
+def compute_jump_scores(returns: pd.DataFrame,
+                        worst_frac: float = JUMP_WORST_FRAC) -> dict:
+    """
+    BNS jump score per stock.  Stocks are RANKED; the worst `worst_frac`
+    fraction is excluded.  At least 3 stocks are always kept.
+
+    Score = mean(max(RV_t / BPV_t − 1, 0))
+      RV_t  = r_t²
+      BPV_t = (π/2) |r_t| |r_{t-1}|
+
+    Relative approach is correct for MASI20 thin-trading data: ALL stocks
+    show elevated absolute BNS — we select relatively smoother ones.
+    """
+    scores: dict[str, float] = {}
+    for t in returns.columns:
+        r = returns[t].dropna().values
+        if len(r) < 10:
+            scores[t] = 0.0
+            continue
+        abs_r   = np.abs(r)
+        rv_day  = r[1:] ** 2
+        bpv_day = (np.pi / 2) * abs_r[1:] * abs_r[:-1]
+        bpv_safe = np.where(bpv_day > 1e-20, bpv_day, np.nan)
+        ratio   = rv_day / bpv_safe
+        excess  = np.nanmean(np.maximum(ratio - 1.0, 0.0))
+        scores[t] = float(excess) if np.isfinite(excess) else 0.0
+
+    n_total  = len(scores)
+    ranked   = sorted(scores.items(), key=lambda x: -x[1])
+    n_excl   = min(int(np.floor(n_total * worst_frac)), n_total - 3)
+    n_excl   = max(n_excl, 0)
+    excl_set = {t for t, _ in ranked[:n_excl]}
+
+    results: dict[str, dict] = {}
+    for rank_i, (t, score) in enumerate(ranked, 1):
+        results[t] = {
+            "bns_score": round(score, 6),
+            "rank":      rank_i,
+            "excluded":  t in excl_set,
+            "n_obs":     int(returns[t].dropna().shape[0]),
+        }
+    return results
+
+
+# ── 4b. Volatility constraint helpers ────────────────────────────────────────
+
+def _check_vol_feasibility(X: np.ndarray,
+                            vol_max: float | None) -> tuple[float | None, float]:
+    """
+    Compute min-variance portfolio vol on the eligible universe.
+    If vol_max is infeasible, return (None, min_vol) — constraint auto-relaxed.
+    """
+    N     = X.shape[1]
+    Sigma = np.cov(X.T)
+    ann   = np.sqrt(252)
+
+    res = minimize(
+        lambda w: float(w @ Sigma @ w),
+        np.ones(N) / N,
+        jac=lambda w: 2 * Sigma @ w,
+        method="SLSQP",
+        bounds=[(0, 1)] * N,
+        constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}],
+        options={"ftol": 1e-10, "maxiter": 1000},
+    )
+    min_vol = float(np.sqrt(max(res.x @ Sigma @ res.x, 0.0))) * ann \
+              if res.success else float(np.sqrt(max(np.ones(N)/N @ Sigma @ np.ones(N)/N, 0.0))) * ann
+
+    if vol_max is None:
+        return None, min_vol
+    if min_vol > vol_max:
+        return None, min_vol   # infeasible — relax
+    return vol_max, min_vol
+
+
+def _vol_constraint_dict(Sigma: np.ndarray,
+                          eff_vol_max: float | None) -> dict | None:
+    if eff_vol_max is None:
+        return None
+    ann = np.sqrt(252)
+    return {"type": "ineq",
+            "fun": lambda w: float(eff_vol_max
+                                   - np.sqrt(max(w @ Sigma @ w, 0.0)) * ann)}
+
+
+def _portfolio_vol(w: np.ndarray, X: np.ndarray) -> float:
+    Sigma = np.cov(X.T)
+    return float(np.sqrt(max(w @ Sigma @ w, 0.0))) * np.sqrt(252)
+
+
+# ── 4c. Eligible universe (liquidity + jump filter) ──────────────────────────
+
+def _eligible(r_stocks: pd.DataFrame,
+              liq_df:     pd.DataFrame | None,
+              measure:    str,
+              prefilter:  float,
+              jump_flags: dict | None = None) -> tuple[list[str], np.ndarray | None]:
+    all_tickers = r_stocks.columns.tolist()
+
+    # Liquidity pre-filter
+    if liq_df is not None and measure in liq_df.columns:
+        liq_ok = [t for t in all_tickers
+                  if t in liq_df.index and liq_df.loc[t, measure] >= prefilter]
+        if len(liq_ok) < 3:
+            liq_ok = (liq_df[measure].nlargest(max(len(liq_df) // 2, 3))
+                      .index.tolist())
+            liq_ok = [t for t in liq_ok if t in all_tickers]
+    else:
+        liq_ok = all_tickers
+
+    # Jump filter
+    if jump_flags:
+        no_jump = [t for t in all_tickers
+                   if not jump_flags.get(t, {}).get("excluded", False)]
+        eligible = [t for t in all_tickers if t in liq_ok and t in no_jump]
+        if len(eligible) < 3:
+            eligible = [t for t in all_tickers if t in liq_ok]
+        if len(eligible) < 3:
+            eligible = all_tickers
+    else:
+        eligible = liq_ok if liq_ok else all_tickers
+
+    l_arr = None
+    if liq_df is not None and measure in liq_df.columns:
+        l_arr = np.array([liq_df.loc[t, measure] if t in liq_df.index else 0.0
+                          for t in eligible])
     return eligible, l_arr
 
 
-def _wal_target(w_ref, l, frac):
+def _wal_target(w_ref: np.ndarray,
+                l: np.ndarray, frac: float) -> tuple[float, float]:
     l_mv  = float(w_ref @ l)
     l_max = float(l.max()) * 0.95
     return l_mv + frac * max(l_max - l_mv, 0.0), l_mv
 
 
-def adaptive_lasso(R_stocks, r_index, liq_df=None,
-                   measure=LIQ_MEASURE, liq_frac=LIQ_TARGET_FRAC,
-                   n_target=N_ASSETS):
+# ── 4d. Adaptive Lasso with vol + jump constraints ────────────────────────────
+
+def adaptive_lasso(R_stocks: pd.DataFrame,
+                   r_index:   pd.Series,
+                   liq_df:    pd.DataFrame | None = None,
+                   measure:   str   = LIQ_MEASURE,
+                   liq_frac:  float = LIQ_TARGET_FRAC,
+                   n_target:  int   = N_ASSETS,
+                   vol_max:   float | None = VOL_MAX_DEFAULT,
+                   jump_flags: dict | None = None
+                   ) -> tuple[pd.Series, float, float, float | None, dict]:
+    """
+    Adaptive Lasso with:
+    • WAL-Amihud liquidity constraint
+    • Annualised volatility ceiling (auto-relaxed if infeasible)
+    • BNS jump pre-filter (worst jump_worst_frac excluded)
+
+    Returns (weights, te_ann, wal_achieved, l_target, metrics_dict)
+    """
+    tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER, jump_flags)
+    if not tickers:
+        return pd.Series(dtype=float), 0.0, float("nan"), None, {}
+
+    R_el = R_stocks[tickers].copy()
+    T, N = R_el.shape
+    X, y = R_el.values, r_index.values
+    Sigma = np.cov(X.T)
+
+    ridge    = Ridge(alpha=1e-3, fit_intercept=False)
+    ridge.fit(X, y)
+    beta_ols = np.abs(ridge.coef_) + 1e-8
+    w_ref    = np.maximum(ridge.coef_, 0)
+    w_ref    = w_ref / w_ref.sum() if w_ref.sum() > 0 else np.ones(N) / N
+
+    # Volatility feasibility
+    eff_vol_max, min_vol_ach = _check_vol_feasibility(X, vol_max)
+
+    # Constraints
+    base_cons = [{"type": "eq", "fun": lambda w: float(w.sum()) - 1.0}]
+    l_tgt = None
+    wal_cons = []
+    if l_arr is not None and liq_frac > 0:
+        l_tgt, _ = _wal_target(w_ref, l_arr, liq_frac)
+        wal_cons  = [{"type": "ineq",
+                      "fun": lambda w, _l=l_arr, _t=l_tgt: float(w @ _l) - _t}]
+    vol_cd   = _vol_constraint_dict(Sigma, eff_vol_max)
+    vol_cons = [vol_cd] if vol_cd else []
+    all_cons = base_cons + wal_cons + vol_cons
+
+    best_w, best_n, best_te = None, 0, np.inf
+    rng = np.random.default_rng(0)
+
+    for alpha_val in np.logspace(-4, 1, 60):
+        apen = alpha_val / beta_ols
+        def obj(w, _a=apen): return float(np.sum((y - X@w)**2)/T + np.sum(_a*np.abs(w)))
+        def jac(w, _a=apen): return -2*X.T@(y - X@w)/T + _a*np.sign(w)
+        for w0 in [np.ones(N)/N, w_ref, rng.dirichlet(np.ones(N))]:
+            res = minimize(obj, w0, jac=jac, method="SLSQP",
+                           bounds=[(0,1)]*N, constraints=all_cons,
+                           options={"ftol":1e-9, "maxiter":800})
+            if not res.success: continue
+            w = res.x.copy(); w[w < 1e-4] = 0.0
+            if w.sum() > 0: w /= w.sum()
+            n_nz = int(np.sum(w > 1e-4))
+            te   = float(np.std(y - X@w) * np.sqrt(252))
+            if not np.isfinite(te): continue
+            if n_nz == n_target and te < best_te:
+                best_te, best_w, best_n = te, w.copy(), n_nz
+            elif best_w is None or abs(n_nz - n_target) < abs(best_n - n_target):
+                best_w, best_n, best_te = w.copy(), n_nz, te
+
+    # Min-variance fallback
+    if best_w is None or not np.isfinite(best_te):
+        top_n  = min(n_target, N)
+        top_idx = np.argsort(np.abs(ridge.coef_))[-top_n:]
+        w0_mv   = np.zeros(N); w0_mv[top_idx] = 1.0/top_n
+        res_mv  = minimize(lambda w: float(w @ Sigma @ w), w0_mv,
+                           jac=lambda w: 2*Sigma@w, method="SLSQP",
+                           bounds=[(0,1)]*N, constraints=all_cons,
+                           options={"ftol":1e-10, "maxiter":2000})
+        if res_mv.success and res_mv.x.sum() > 0:
+            best_w = np.maximum(res_mv.x, 0)
+            best_w[best_w < 1e-4] = 0.0
+            if best_w.sum() > 0: best_w /= best_w.sum()
+        else:
+            best_w = np.zeros(N); best_w[top_idx] = 1.0/top_n
+        best_te = float(np.std(y - X@best_w) * np.sqrt(252))
+
+    result_w = pd.Series(best_w, index=tickers)
+    result_w = result_w[result_w > 1e-4].sort_values(ascending=False)
+
+    wal_ach = float("nan")
+    if liq_df is not None and l_arr is not None:
+        l_dict  = dict(zip(tickers, l_arr))
+        wal_ach = float(sum(result_w.get(t, 0) * l_dict.get(t, 0)
+                            for t in result_w.index))
+    vol_ach = _portfolio_vol(best_w, X)
+
+    metrics = {
+        "vol_ann":               round(vol_ach * 100, 4),
+        "vol_max_requested":     None if vol_max is None else round(vol_max * 100, 2),
+        "vol_max_effective":     None if eff_vol_max is None else round(eff_vol_max * 100, 2),
+        "min_achievable_vol":    round(min_vol_ach * 100, 4),
+        "vol_constraint_active": eff_vol_max is not None,
+        "vol_satisfied":         vol_ach <= (vol_max or np.inf),
+        "n_jumped_excluded":     sum(1 for v in (jump_flags or {}).values() if v.get("excluded")),
+    }
+    return result_w, best_te, wal_ach, l_tgt, metrics
+
+
+# ── 4e. Bayesian MCMC with vol + jump constraints ─────────────────────────────
+
+def bayesian_sparse(R_stocks: pd.DataFrame,
+                    r_index:   pd.Series,
+                    liq_df:    pd.DataFrame | None = None,
+                    measure:   str   = LIQ_MEASURE,
+                    liq_frac:  float = LIQ_TARGET_FRAC,
+                    n_samples: int   = N_MCMC,
+                    burnin:    int   = MCMC_BURNIN,
+                    vol_max:   float | None = VOL_MAX_DEFAULT,
+                    jump_flags: dict | None = None
+                    ) -> tuple[pd.DataFrame, tuple, float, float | None, dict]:
+    """
+    Bayesian sparse MCMC with:
+    • WAL-Amihud liquidity post-projection
+    • Volatility ceiling post-projection
+    • BNS jump pre-filter
+
+    Returns (result_df, (te_mean, te_lo95, te_hi95), wal_achieved, l_target, metrics_dict)
+    """
+    tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER, jump_flags)
+    if not tickers:
+        return (pd.DataFrame(columns=["Weight"]),
+                (0.0, 0.0, 0.0), float("nan"), None, {})
+
+    R_el  = R_stocks[tickers].copy()
+    X, y  = R_el.values, r_index.values
+    T, N  = X.shape
+    Sigma = np.cov(X.T)
+
+    eff_vol_max, min_vol_ach = _check_vol_feasibility(X, vol_max)
+
+    l_tgt = None
+    if l_arr is not None and liq_frac > 0:
+        w_ols = np.linalg.lstsq(X, y, rcond=None)[0]
+        w_pos = np.maximum(w_ols, 0)
+        w_pos = w_pos/w_pos.sum() if w_pos.sum() > 0 else np.ones(N)/N
+        l_tgt, _ = _wal_target(w_pos, l_arr, liq_frac)
+
+    # MCMC calibration (unchanged from original)
+    w_ols  = np.linalg.lstsq(X, y, rcond=None)[0]
+    res_   = y - X@w_ols
+    mad    = np.median(np.abs(res_ - np.median(res_)))
+    sigma2 = max((1.4826*mad)**2, 1e-12)
+    tau_c  = 2e-3; Lambda = 1.0/(2.0*tau_c**2)
+    eps    = 1e-8
+    s_raw  = np.linalg.norm(X, axis=0)/np.sqrt(T)
+    alpha  = np.maximum(s_raw, eps)/(np.maximum(s_raw, eps).mean() + eps)
+
+    A_lip  = X.T@X/sigma2 + 2.0*Lambda*np.ones((N, N))
+    v_l    = np.random.randn(N); v_l /= np.linalg.norm(v_l)
+    for _ in range(40): v_l = A_lip@v_l; v_l /= np.linalg.norm(v_l)
+    Lf   = max(float(v_l@A_lip@v_l), 1e-8)
+    step = 0.9/(2.0*Lf); lam = 1.0/Lf
+
+    w_ref2 = w_ols - (w_ols.sum()-1)/N
+    theta0 = max(N/(np.sum(alpha*np.abs(w_ref2))+eps), 1e-6)
+    theta  = theta0; eta = np.log(theta)
+    theta_lo, theta_hi = theta0/10, theta0*10
+    w = w_ref2.copy(); eta_hist = []
+    for k in range(400):
+        gf   = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
+        wp   = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
+        w    = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
+        rho  = 1.0/(k+51)
+        eta  = np.clip(eta + rho*(N - theta*np.sum(alpha*np.abs(w))),
+                       np.log(theta_lo), np.log(theta_hi))
+        theta = np.exp(eta)
+        if k >= 150: eta_hist.append(eta)
+    if eta_hist:
+        wts = np.arange(1, len(eta_hist)+1, dtype=float)
+        theta = np.exp(np.average(eta_hist, weights=wts))
+
+    w_samples = np.zeros((n_samples, N))
+    for s in range(n_samples + burnin):
+        gf = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
+        wp = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
+        w  = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
+        if s >= burnin: w_samples[s-burnin] = w
+
+    w_map = np.zeros(N); z = np.zeros(N); t_f = 1.0
+    for _ in range(1000):
+        gz  = -(1/sigma2)*(X.T@(y-X@z)) + 2*Lambda*(z.sum()-1)
+        wp  = z - (1/Lf)*gz
+        wn  = np.sign(wp)*np.maximum(np.abs(wp)-(1/Lf)*theta*alpha, 0)
+        tn  = (1+np.sqrt(1+4*t_f**2))/2
+        z   = wn + ((t_f-1)/tn)*(wn-w_map); w_map = wn.copy(); t_f = tn
+
+    post_sds  = np.std(w_samples, axis=0)
+    tau_post  = 2.5*np.median(post_sds)
+    act_probs = (np.abs(w_samples) >= tau_post).mean(axis=0)
+    w_mean    = np.mean(w_samples, axis=0)
+    mask      = (np.abs(w_map) >= tau_post) & (act_probs >= 0.50) & (w_map > 0)
+    support   = np.where(mask)[0]
+
+    if len(support) >= 2:
+        X_S = X[:, support]; N_S = len(support); aS = alpha[support]
+        AS  = X_S.T@X_S/sigma2 + 2*Lambda*np.ones((N_S, N_S))
+        vS  = np.random.randn(N_S); vS /= np.linalg.norm(vS)
+        for _ in range(30): vS = AS@vS; vS /= np.linalg.norm(vS)
+        LfS = max(float(vS@AS@vS), 1e-8)
+        ws = np.ones(N_S)/N_S; zs = ws.copy(); ts = 1.0
+        for _ in range(1500):
+            gs  = -(1/sigma2)*(X_S.T@(y-X_S@zs)) + 2*Lambda*(zs.sum()-1)
+            wps = zs - (1/LfS)*gs
+            wns = np.maximum(wps-(1/LfS)*theta*aS, 0)
+            tns = (1+np.sqrt(1+4*ts**2))/2
+            zs  = wns + ((ts-1)/tns)*(wns-ws); ws = wns.copy(); ts = tns
+        ws = np.maximum(ws-(ws.sum()-1)/N_S, 0)
+        if ws.sum() > 0: ws /= ws.sum()
+        w_final = np.zeros(N); w_final[support] = ws
+    elif len(support) == 1:
+        top5 = np.argsort(w_mean)[-5:]
+        w_final = np.zeros(N); w_final[top5] = 0.2
+    else:
+        pos  = np.where(w_mean > 0, w_mean, 0)
+        top  = np.argsort(pos)[-(min(N_ASSETS, N)):]
+        w_final = np.zeros(N); w_final[top] = pos[top]
+        if w_final.sum() > 0: w_final /= w_final.sum()
+
+    # Post-projection: WAL + volatility jointly
+    cons_proj = [{"type": "eq", "fun": lambda w: float(w.sum()) - 1.0}]
+    if l_arr is not None and l_tgt is not None and liq_frac > 0:
+        cons_proj.append({"type": "ineq",
+                          "fun": lambda w, _l=l_arr, _t=l_tgt: float(w@_l) - _t})
+    vol_cd = _vol_constraint_dict(Sigma, eff_vol_max)
+    if vol_cd:
+        cons_proj.append(vol_cd)
+
+    w_warm = w_final.copy()
+    res_p  = minimize(lambda w: 0.5*float(np.sum((w-w_warm)**2)),
+                      w_warm, jac=lambda w: w-w_warm, method="SLSQP",
+                      bounds=[(0,1)]*N, constraints=cons_proj,
+                      options={"ftol":1e-10, "maxiter":2000})
+    if res_p.success and res_p.x.sum() > 0:
+        w_final = np.maximum(res_p.x, 0)
+        w_final[w_final < 1e-4] = 0.0
+        if w_final.sum() > 0: w_final /= w_final.sum()
+
+    wal_ach = float(w_final @ l_arr) if l_arr is not None else float("nan")
+    vol_ach = _portfolio_vol(w_final, X)
+    te_samp = np.std(y[:, None] - X@w_samples.T, axis=0)*np.sqrt(252)
+
+    result  = pd.DataFrame({"Weight": w_final, "ActP": act_probs, "PostMean": w_mean},
+                            index=tickers)
+    result  = result[result["Weight"] > 1e-6].sort_values("Weight", ascending=False)
+
+    metrics = {
+        "vol_ann":               round(vol_ach * 100, 4),
+        "vol_max_requested":     None if vol_max is None else round(vol_max * 100, 2),
+        "vol_max_effective":     None if eff_vol_max is None else round(eff_vol_max * 100, 2),
+        "min_achievable_vol":    round(min_vol_ach * 100, 4),
+        "vol_constraint_active": eff_vol_max is not None,
+        "vol_satisfied":         vol_ach <= (vol_max or np.inf),
+        "n_jumped_excluded":     sum(1 for v in (jump_flags or {}).values() if v.get("excluded")),
+    }
+    return (result,
+            (float(te_samp.mean()), float(np.percentile(te_samp, 2.5)),
+             float(np.percentile(te_samp, 97.5))),
+            wal_ach, l_tgt, metrics)
     tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER)
     if not tickers:
         return pd.Series(dtype=float), 0.0, float("nan"), None
@@ -1417,145 +1889,13 @@ def adaptive_lasso(R_stocks, r_index, liq_df=None,
     return result, best_te, wal_ach, l_tgt
 
 
-def bayesian_sparse(R_stocks, r_index, liq_df=None,
-                    measure=LIQ_MEASURE, liq_frac=LIQ_TARGET_FRAC,
-                    n_samples=N_MCMC, burnin=MCMC_BURNIN):
-    tickers, l_arr = _eligible(R_stocks, liq_df, measure, LIQ_PREFILTER)
-    if not tickers:
-        return pd.DataFrame(columns=["Weight"]), (0.0, 0.0, 0.0), float("nan"), None
-
-    R_el   = R_stocks[tickers].copy()
-    X, y   = R_el.values, r_index.values
-    T, N   = X.shape
-
-    l_tgt = None
-    if l_arr is not None and liq_frac > 0:
-        w_ols = np.linalg.lstsq(X, y, rcond=None)[0]
-        w_pos = np.maximum(w_ols, 0)
-        w_pos = w_pos/w_pos.sum() if w_pos.sum() > 0 else np.ones(N)/N
-        l_tgt, _ = _wal_target(w_pos, l_arr, liq_frac)
-
-    # MCMC setup
-    w_ols  = np.linalg.lstsq(X, y, rcond=None)[0]
-    res_   = y - X@w_ols
-    mad    = np.median(np.abs(res_ - np.median(res_)))
-    sigma2 = max((1.4826*mad)**2, 1e-12)
-    tau_c  = 2e-3; Lambda = 1.0/(2.0*tau_c**2)
-    eps    = 1e-8
-    s_raw  = np.linalg.norm(X, axis=0)/np.sqrt(T)
-    alpha  = np.maximum(s_raw, eps)/(np.maximum(s_raw, eps).mean() + eps)
-
-    A_lip  = X.T@X/sigma2 + 2.0*Lambda*np.ones((N, N))
-    v_l    = np.random.randn(N); v_l /= np.linalg.norm(v_l)
-    for _ in range(40):
-        v_l = A_lip@v_l; v_l /= np.linalg.norm(v_l)
-    Lf   = max(float(v_l@A_lip@v_l), 1e-8)
-    step = 0.9/(2.0*Lf); lam = 1.0/Lf
-
-    # SAPG calibration
-    w_ref2 = w_ols - (w_ols.sum()-1)/N
-    theta0 = max(N/(np.sum(alpha*np.abs(w_ref2))+eps), 1e-6)
-    theta  = theta0; eta = np.log(theta)
-    theta_lo, theta_hi = theta0/10, theta0*10
-    w = w_ref2.copy()
-    eta_hist = []
-    for k in range(400):
-        gf   = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
-        wp   = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
-        w    = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
-        rho  = 1.0/(k+51)
-        eta  = np.clip(eta + rho*(N - theta*np.sum(alpha*np.abs(w))),
-                       np.log(theta_lo), np.log(theta_hi))
-        theta = np.exp(eta)
-        if k >= 150: eta_hist.append(eta)
-    if eta_hist:
-        wts = np.arange(1, len(eta_hist)+1, dtype=float)
-        theta = np.exp(np.average(eta_hist, weights=wts))
-
-    # Long chain
-    w_samples = np.zeros((n_samples, N))
-    for s in range(n_samples + burnin):
-        gf = -(1/sigma2)*(X.T@(y-X@w)) + 2*Lambda*(w.sum()-1)
-        wp = w - step*gf + np.sqrt(2*step)*np.random.randn(N)
-        w  = np.sign(wp)*np.maximum(np.abs(wp)-lam*theta*alpha, 0)
-        if s >= burnin: w_samples[s-burnin] = w
-
-    # MAP via FISTA
-    w_map = np.zeros(N); z = np.zeros(N); t_f = 1.0
-    for _ in range(1000):
-        gz  = -(1/sigma2)*(X.T@(y-X@z)) + 2*Lambda*(z.sum()-1)
-        wp  = z - (1/Lf)*gz
-        wn  = np.sign(wp)*np.maximum(np.abs(wp)-(1/Lf)*theta*alpha, 0)
-        tn  = (1 + np.sqrt(1+4*t_f**2))/2
-        z   = wn + ((t_f-1)/tn)*(wn-w_map); w_map = wn.copy(); t_f = tn
-
-    # UQ gating
-    post_sds  = np.std(w_samples, axis=0)
-    tau_post  = 2.5*np.median(post_sds)
-    act_probs = (np.abs(w_samples) >= tau_post).mean(axis=0)
-    w_mean    = np.mean(w_samples, axis=0)
-    mask      = (np.abs(w_map) >= tau_post) & (act_probs >= 0.50) & (w_map > 0)
-    support   = np.where(mask)[0]
-
-    if len(support) >= 2:
-        X_S = X[:, support]; N_S = len(support); aS = alpha[support]
-        AS  = X_S.T@X_S/sigma2 + 2*Lambda*np.ones((N_S, N_S))
-        vS  = np.random.randn(N_S); vS /= np.linalg.norm(vS)
-        for _ in range(30): vS = AS@vS; vS /= np.linalg.norm(vS)
-        LfS = max(float(vS@AS@vS), 1e-8)
-        ws = np.ones(N_S)/N_S; zs = ws.copy(); ts = 1.0
-        for _ in range(1500):
-            gs  = -(1/sigma2)*(X_S.T@(y-X_S@zs)) + 2*Lambda*(zs.sum()-1)
-            wps = zs - (1/LfS)*gs
-            wns = np.maximum(wps - (1/LfS)*theta*aS, 0)
-            tns = (1+np.sqrt(1+4*ts**2))/2
-            zs  = wns + ((ts-1)/tns)*(wns-ws); ws = wns.copy(); ts = tns
-        ws = np.maximum(ws-(ws.sum()-1)/N_S, 0)
-        if ws.sum() > 0: ws /= ws.sum()
-        w_final = np.zeros(N); w_final[support] = ws
-    elif len(support) == 1:
-        top5 = np.argsort(w_mean)[-5:]
-        w_final = np.zeros(N); w_final[top5] = 0.2
-    else:
-        pos  = np.where(w_mean > 0, w_mean, 0)
-        top  = np.argsort(pos)[-(min(N_ASSETS, N)):]
-        w_final = np.zeros(N); w_final[top] = pos[top]
-        if w_final.sum() > 0: w_final /= w_final.sum()
-
-    # WAL post-projection
-    wal_ach = float("nan")
-    if l_arr is not None and l_tgt is not None and liq_frac > 0:
-        w_warm = w_final.copy()
-        c_proj = [{"type":"eq",   "fun": lambda w: float(w.sum()) - 1.0},
-                  {"type":"ineq", "fun": lambda w, _l=l_arr, _t=l_tgt: float(w@_l) - _t}]
-        res_p  = minimize(lambda w: 0.5*float(np.sum((w-w_warm)**2)),
-                          w_warm, jac=lambda w: w-w_warm, method="SLSQP",
-                          bounds=[(0,1)]*N, constraints=c_proj,
-                          options={"ftol":1e-10, "maxiter":2000})
-        if res_p.success and res_p.x.sum() > 0:
-            w_final = np.maximum(res_p.x, 0)
-            w_final[w_final < 1e-4] = 0.0
-            if w_final.sum() > 0: w_final /= w_final.sum()
-        if l_arr is not None:
-            wal_ach = float(w_final @ l_arr)
-
-    te_samp = np.std(y[:, None] - X@w_samples.T, axis=0)*np.sqrt(252)
-    result  = pd.DataFrame({"Weight": w_final, "ActP": act_probs, "PostMean": w_mean},
-                            index=tickers)
-    result  = result[result["Weight"] > 1e-6].sort_values("Weight", ascending=False)
-    return result, (float(te_samp.mean()), float(np.percentile(te_samp, 2.5)),
-                    float(np.percentile(te_samp, 97.5))), wal_ach, l_tgt
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  ══ 5.  REBALANCING ENGINE  ═════════════════════════════════════════════════
-# ─────────────────────────────────────────────────────────────────────────────
-
 def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
                   liq_frac: float = LIQ_TARGET_FRAC,
                   n_assets: int = N_ASSETS,
-                  status_cb=None) -> dict:
-    """Run Lasso + Bayesian optimisation on the last 252 trading days."""
+                  status_cb=None,
+                  vol_max: float | None = VOL_MAX_DEFAULT,
+                  jump_worst_frac: float = JUMP_WORST_FRAC) -> dict:
+    """Run Lasso + Bayesian optimisation with WAL, vol ceiling, and jump filter."""
 
     stock_cols = [c for c in prices.columns if c != "MASI20"]
     if "MASI20" not in prices.columns:
@@ -1563,12 +1903,10 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
     if len(stock_cols) < 3:
         return {"error": f"Seulement {len(stock_cols)} ticker(s) chargé(s). Minimum 3 requis."}
 
-    # Log-returns
     rets     = np.log(prices / prices.shift(1)).dropna()
     r_stocks = rets[stock_cols].dropna(how="all")
     r_index  = rets["MASI20"].reindex(r_stocks.index).fillna(0)
 
-    # Align
     common   = r_stocks.index.intersection(r_index.dropna().index)
     r_stocks = r_stocks.loc[common].dropna(axis=1, thresh=int(0.6*len(common)))
     r_index  = r_index.loc[common]
@@ -1576,9 +1914,8 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
     if len(r_stocks) < 60:
         return {"error": f"Seulement {len(r_stocks)} jours de données alignées. Minimum 60."}
 
-    # Use last 252 days
-    r_stocks = r_stocks.iloc[-252:]
-    r_index  = r_index.iloc[-252:]
+    r_stocks   = r_stocks.iloc[-252:]
+    r_index    = r_index.iloc[-252:]
     stock_cols = r_stocks.columns.tolist()
 
     vol_tr = volumes.reindex(r_stocks.index).fillna(0) if volumes is not None else None
@@ -1587,41 +1924,63 @@ def run_rebalance(prices: pd.DataFrame, volumes: pd.DataFrame,
     if status_cb: status_cb("📐 Calcul des scores de liquidité WAL…")
     liq_df = compute_liquidity(prc_tr, vol_tr, r_stocks)
 
-    if status_cb: status_cb("🔵 Adaptive Lasso + WAL en cours…")
-    lasso_w, lasso_te, lasso_wal, lasso_ltgt = adaptive_lasso(
-        r_stocks, r_index, liq_df, LIQ_MEASURE, liq_frac, n_assets)
+    if status_cb: status_cb(f"📉 Détection des sauts BNS (exclusion pire {jump_worst_frac:.0%})…")
+    jump_flags = compute_jump_scores(r_stocks, jump_worst_frac)
+    n_excl = sum(1 for v in jump_flags.values() if v.get("excluded"))
 
-    if status_cb: status_cb("🟣 Bayesian MCMC + WAL en cours…")
-    bayes_df, bayes_te, bayes_wal, bayes_ltgt = bayesian_sparse(
+    if status_cb: status_cb(f"🔵 Adaptive Lasso + WAL + vol ≤ {vol_max*100:.0f}% + {n_excl} sauts exclus…")
+    lasso_w, lasso_te, lasso_wal, lasso_ltgt, lasso_m = adaptive_lasso(
+        r_stocks, r_index, liq_df, LIQ_MEASURE, liq_frac, n_assets,
+        vol_max=vol_max, jump_flags=jump_flags)
+
+    if status_cb: status_cb(f"🟣 Bayesian MCMC + WAL + vol + sauts…")
+    bayes_df, bayes_te, bayes_wal, bayes_ltgt, bayes_m = bayesian_sparse(
         r_stocks, r_index, liq_df, LIQ_MEASURE, liq_frac,
-        n_samples=N_MCMC, burnin=MCMC_BURNIN)
+        n_samples=N_MCMC, burnin=MCMC_BURNIN,
+        vol_max=vol_max, jump_flags=jump_flags)
 
     ts  = datetime.now().strftime("%Y%m%d_%H%M%S")
     res = {
-        "run_date":   date.today().isoformat(),
-        "run_ts":     ts,
-        "n_days":     len(r_stocks),
-        "stock_cols": stock_cols,
-        "liq_frac":   liq_frac,
+        "run_date":        date.today().isoformat(),
+        "run_ts":          ts,
+        "n_days":          len(r_stocks),
+        "stock_cols":      stock_cols,
+        "liq_frac":        liq_frac,
+        "vol_max":         vol_max,
+        "jump_worst_frac": jump_worst_frac,
+        "jump_analysis":   jump_flags,
         "lasso": {
-            "weights":  lasso_w.to_dict(),
-            "te_ann":   round(lasso_te*100, 4),
-            "wal":      round(lasso_wal, 6) if not np.isnan(lasso_wal) else None,
-            "l_target": round(lasso_ltgt, 6) if lasso_ltgt else None,
+            "weights":               lasso_w.to_dict(),
+            "te_ann":                round(lasso_te*100, 4),
+            "wal":                   round(lasso_wal, 6) if not np.isnan(lasso_wal) else None,
+            "l_target":              round(lasso_ltgt, 6) if lasso_ltgt else None,
+            "vol_ann":               lasso_m.get("vol_ann"),
+            "vol_max_requested":     lasso_m.get("vol_max_requested"),
+            "vol_constraint_active": lasso_m.get("vol_constraint_active"),
+            "vol_satisfied":         lasso_m.get("vol_satisfied"),
+            "min_achievable_vol":    lasso_m.get("min_achievable_vol"),
+            "n_jumped_excluded":     lasso_m.get("n_jumped_excluded"),
         },
         "bayes": {
-            "weights":  bayes_df["Weight"].to_dict(),
-            "te_ann":   round(bayes_te[0]*100, 4),
-            "te_lo95":  round(bayes_te[1]*100, 4),
-            "te_hi95":  round(bayes_te[2]*100, 4),
-            "wal":      round(bayes_wal, 6) if not np.isnan(bayes_wal) else None,
-            "l_target": round(bayes_ltgt, 6) if bayes_ltgt else None,
+            "weights":               bayes_df["Weight"].to_dict(),
+            "te_ann":                round(bayes_te[0]*100, 4),
+            "te_lo95":               round(bayes_te[1]*100, 4),
+            "te_hi95":               round(bayes_te[2]*100, 4),
+            "wal":                   round(bayes_wal, 6) if not np.isnan(bayes_wal) else None,
+            "l_target":              round(bayes_ltgt, 6) if bayes_ltgt else None,
+            "vol_ann":               bayes_m.get("vol_ann"),
+            "vol_max_requested":     bayes_m.get("vol_max_requested"),
+            "vol_constraint_active": bayes_m.get("vol_constraint_active"),
+            "vol_satisfied":         bayes_m.get("vol_satisfied"),
+            "min_achievable_vol":    bayes_m.get("min_achievable_vol"),
+            "n_jumped_excluded":     bayes_m.get("n_jumped_excluded"),
         },
         "liquidity": liq_df.to_dict() if liq_df is not None else {},
     }
-    (RESULTS_DIR / f"rebalance_{ts}.json").write_text(json.dumps(res, indent=2))
-    (RESULTS_DIR / "latest.json").write_text(json.dumps(res, indent=2))
-    return res
+    res_safe = _np_safe(res)
+    (RESULTS_DIR / f"rebalance_{ts}.json").write_text(json.dumps(res_safe, indent=2))
+    (RESULTS_DIR / "latest.json").write_text(json.dumps(res_safe, indent=2))
+    return res_safe
 
 
 def load_latest() -> dict | None:
@@ -1685,9 +2044,35 @@ def page_dashboard(prices, volumes, meta):
     st.title("📊 MASI20 Hedge Platform — Tableau de Bord")
     latest = load_latest()
 
-    # KPIs
+    # ── Live MASI20 — always use the freshest available value ─────────────────
+    sess        = bvc_session_status()
+    masi_live   = _get_live_masi20(sess, prices)   # futures JSON > session_state > Excel
+
+    # Auto-refresh every 5 min during live session (keeps MASI20 current)
+    if sess["is_live"]:
+        st.markdown(
+            '<meta http-equiv="refresh" content="300">',
+            unsafe_allow_html=True,
+        )
+        st.success(f"🟢 {sess['message']}  |  Actualisation auto toutes les 5 min")
+    else:
+        st.warning(f"🔴 {sess['message']}")
+
+    # ── KPIs — row 1 ─────────────────────────────────────────────────────────
     k1, k2, k3, k4 = st.columns(4)
-    if prices is not None and "MASI20" in prices.columns:
+
+    # MASI20: prefer live value; use Excel only as fallback
+    if masi_live:
+        masi_excel = None
+        if prices is not None and "MASI20" in prices.columns:
+            s = prices["MASI20"].dropna()
+            if len(s) >= 2:
+                masi_excel = float(s.iloc[-1])
+        prev_close = masi_excel if masi_excel else masi_live
+        chg = (masi_live / prev_close - 1) * 100 if prev_close else 0.0
+        k1.metric("MASI20 (live)" if sess["is_live"] else "MASI20 (dernier)",
+                  f"{masi_live:,.2f}", f"{chg:+.2f}%", delta_color="normal")
+    elif prices is not None and "MASI20" in prices.columns:
         masi = prices["MASI20"].dropna()
         if len(masi) >= 2:
             chg = (masi.iloc[-1]/masi.iloc[-2]-1)*100
@@ -1701,21 +2086,68 @@ def page_dashboard(prices, volumes, meta):
 
     if latest:
         k3.metric("Lasso TE (ann.)", f"{latest['lasso']['te_ann']:.3f}%",
-                  f"{latest['lasso'].get('n_days', '?')} jours de données")
+                  f"{latest.get('n_days', latest['lasso'].get('n_days','?'))} jours")
+        te_lo = latest['bayes'].get('te_lo95', 0)
+        te_hi = latest['bayes'].get('te_hi95', 0)
         k4.metric("Bayes TE (ann.)", f"{latest['bayes']['te_ann']:.3f}%",
-                  f"IC 95%: [{latest['bayes'].get('te_lo95'):.3f}–{latest['bayes'].get('te_hi95'):.3f}%]")
+                  f"IC 95%: [{te_lo:.3f}–{te_hi:.3f}%]")
     else:
         k3.metric("Lasso TE", "—", "Lancez le rééquilibrage")
         k4.metric("Bayes TE", "—")
 
+    # ── Beta metrics (Lasso β and Bayes β vs MASI20) ─────────────────────────
+    if latest and prices is not None and "MASI20" in prices.columns:
+        rets      = np.log(prices / prices.shift(1)).dropna()
+        r_masi    = rets["MASI20"].dropna()
+        var_masi  = float(r_masi.var())
+
+        def _portfolio_beta(weights: dict) -> float | None:
+            if not weights or var_masi <= 0:
+                return None
+            w_series = pd.Series(weights)
+            tickers  = [t for t in w_series.index if t in rets.columns]
+            if not tickers:
+                return None
+            r_pf = rets[tickers].dot(w_series[tickers] / w_series[tickers].sum())
+            common = r_pf.index.intersection(r_masi.index)
+            if len(common) < 20:
+                return None
+            cov = float(r_pf.loc[common].cov(r_masi.loc[common]))
+            return round(cov / var_masi, 4)
+
+        beta_lasso = _portfolio_beta(latest["lasso"]["weights"])
+        beta_bayes = _portfolio_beta(latest["bayes"]["weights"])
+
+        b1, b2, b3, b4 = st.columns(4)
+        if beta_lasso is not None:
+            b1.metric("β Lasso / MASI20", f"{beta_lasso:.4f}",
+                      help="Sensibilité du portefeuille Lasso aux mouvements du MASI20. "
+                           "β=1 → réplique parfaitement, β<1 → moins volatile.")
+        if beta_bayes is not None:
+            b2.metric("β Bayes / MASI20", f"{beta_bayes:.4f}",
+                      help="Sensibilité du portefeuille Bayes aux mouvements du MASI20.")
+        if beta_lasso is not None and beta_bayes is not None:
+            b3.metric("Vol Lasso (ann.)",
+                      f"{latest['lasso'].get('vol_ann','—')}%"
+                      if latest['lasso'].get('vol_ann') else "—")
+            b4.metric("Vol Bayes (ann.)",
+                      f"{latest['bayes'].get('vol_ann','—')}%"
+                      if latest['bayes'].get('vol_ann') else "—")
+
     st.divider()
 
-    # Price chart
+    # ── Price chart ───────────────────────────────────────────────────────────
     if prices is not None and "MASI20" in prices.columns:
         st.subheader("Évolution MASI20 & constituants")
         fig = go.Figure()
         masi = prices["MASI20"].dropna()
-        fig.add_trace(go.Scatter(x=masi.index, y=masi/masi.iloc[0]*100,
+
+        # Add live MASI20 point if it differs from last Excel value
+        masi_plot = masi.copy()
+        if masi_live and abs(masi_live - float(masi.iloc[-1])) > 0.01:
+            masi_plot.loc[pd.Timestamp.now()] = masi_live
+
+        fig.add_trace(go.Scatter(x=masi_plot.index, y=masi_plot/masi_plot.iloc[0]*100,
                                  name="MASI20", line=dict(color=GOLD, width=2.5)))
         stock_cols = [c for c in prices.columns if c != "MASI20"]
         lasso_tks  = list(latest["lasso"]["weights"].keys()) if latest else stock_cols[:5]
@@ -1732,15 +2164,21 @@ def page_dashboard(prices, volumes, meta):
                           margin=dict(t=10, b=60))
         st.plotly_chart(fig, use_container_width=True)
 
-    # Weights
+    # ── Weights ───────────────────────────────────────────────────────────────
     if latest:
         st.subheader("⚖️ Poids du portefeuille de couverture")
         c1, c2 = st.columns(2)
-        for col, method, key in [(c1,"Adaptive Lasso + WAL","lasso"),
-                                  (c2,"Bayesian MCMC + WAL","bayes")]:
+        for col, method, key in [(c1,"Adaptive Lasso","lasso"),
+                                  (c2,"Bayesian MCMC","bayes")]:
             with col:
-                st.markdown(f"**{method}**  TE = `{latest[key]['te_ann']:.3f}%`")
-                wdict = latest[key]["weights"]
+                r = latest[key]
+                beta_val = beta_lasso if key == "lasso" else beta_bayes \
+                           if latest and prices is not None and "MASI20" in prices.columns else None
+                st.markdown(
+                    f"**{method}**  TE=`{r['te_ann']:.3f}%`"
+                    + (f"  β=`{beta_val:.4f}`" if beta_val is not None else "")
+                )
+                wdict = r["weights"]
                 df_w  = pd.DataFrame([
                     {"Ticker": t, "Société": TICKER_NAMES.get(t,t), "Poids (%)": round(v*100,2)}
                     for t,v in sorted(wdict.items(), key=lambda x:-x[1])
@@ -1753,7 +2191,7 @@ def page_dashboard(prices, volumes, meta):
                                         showlegend=True, margin=dict(t=5,b=5,l=5,r=5))
                     st.plotly_chart(fig_p, use_container_width=True)
 
-    # Data status
+    # ── Data status ───────────────────────────────────────────────────────────
     st.divider()
     st.subheader("📁 Statut des fichiers de données")
     rows_status = []
@@ -1803,21 +2241,13 @@ def page_scraper(meta):
         # ── Ticker selection — always visible, with "All" shortcut ──
         col_top1, col_top2 = st.columns([4, 1])
         with col_top1:
-            # Select-all toggle
-            select_all = st.toggle("☑️ Tous les tickers (20)", value=False, key="sel_all_toggle")
-            if select_all:
-                default_sel = TICKERS[:]
-            else:
-                default_sel = st.session_state.get("prev_sel", TICKERS[:3])
-
             ticker_sel = st.multiselect(
                 "Tickers à scraper",
                 options=TICKERS,
-                default=default_sel,
+                default=TICKERS,
                 format_func=lambda t: f"{t} — {TICKER_NAMES.get(t, t)}",
                 key="ticker_multisel",
             )
-            st.session_state["prev_sel"] = ticker_sel
 
         with col_top2:
             # Before market opens (< 09:30), the data on BVC is still yesterday's close
@@ -2092,6 +2522,22 @@ def page_scraper(meta):
                 fut = scrape_futures_selenium()
             _log_futures(fut)
             st.session_state["last_futures"] = fut
+
+            # ── Extract MASI20 spot and push to session_state ───────────
+            # This makes it available to the pricer, hedge calc, and portfolio tracker
+            try:
+                _, _m20df = _build_futures_tables(fut)
+                if len(_m20df) > 0:
+                    _val_raw = _m20df["Valeur"].iloc[0]
+                    if _val_raw and _val_raw != "—":
+                        _val = float(str(_val_raw).replace(" ","").replace(",","."))
+                        if 500 < _val < 5000:
+                            st.session_state["masi20_live"] = _val
+                            # Clear data cache so all pages see the new MASI20 value
+                            st.cache_data.clear()
+            except Exception:
+                pass
+
             if fut.get("error") and not fut.get("raw_rows"):
                 st.error(f"❌ {fut['error']}")
 
@@ -2129,7 +2575,7 @@ def page_scraper(meta):
                     return ""
             if "Var. %" in fut_df.columns:
                 st.dataframe(
-                    fut_df.style.applymap(_style_var, subset=["Var. %"]),
+                    fut_df.style.map(_style_var, subset=["Var. %"]),
                     hide_index=True, use_container_width=True
                 )
             else:
@@ -2149,7 +2595,7 @@ def page_scraper(meta):
                     except Exception:
                         return ""
                 st.dataframe(
-                    m20_df.style.applymap(_style_var_pct, subset=["Variation (%)"]),
+                    m20_df.style.map(_style_var_pct, subset=["Variation (%)"]),
                     hide_index=True, use_container_width=True
                 )
             else:
@@ -2395,18 +2841,34 @@ def _get_live_prices(tickers: list[str], sess: dict) -> dict[str, float]:
     return result
 
 
+def _is_year(v) -> bool:
+    """Return True if value looks like a calendar year (1990-2100)."""
+    try:
+        return 1990 <= float(v) <= 2100 and float(v) == int(float(v))
+    except Exception:
+        return False
+
+
 def _get_live_masi20(sess: dict, prices_df) -> float | None:
     """
-    Return the best MASI20 spot:
-      1. Live: st.session_state["masi20_live"] (set by tab3 live scrape)
-      2. Latest futures_selenium/manual JSON (already scraped by BVC scraper)
-      3. prices_df MASI20 column last row (Excel)
+    Return best MASI20 spot value:
+      1. session_state["masi20_live"]
+      2. Latest futures JSON
+      3. MASI20.xlsx last valid row
+    Rejects year values (e.g. 2026) at every level.
     """
-    # 1. Live value memorised from tab3 scrape
-    live_val = st.session_state.get("masi20_live")
-    if live_val and float(live_val) > 0:
-        return float(live_val)
-    # 1. Try scraped futures JSON for MASI20 Valeur
+    def _valid(v) -> bool:
+        try:
+            f = float(v)
+            return 1000 < f < 2000 and not _is_year(f)
+        except Exception:
+            return False
+
+    # 1. Session state
+    if _valid(st.session_state.get("masi20_live")):
+        return float(st.session_state["masi20_live"])
+
+    # 2. Futures JSON
     for fname in ["futures_selenium.json", "futures_manual.json"]:
         lf = LOG_DIR / fname
         if not lf.exists():
@@ -2415,30 +2877,20 @@ def _get_live_masi20(sess: dict, prices_df) -> float | None:
             entries = json.loads(lf.read_text())
             if not entries:
                 continue
-            last = entries[-1]
-            # Try the structured masi20 row via _build_futures_tables
-            _, masi_df = _build_futures_tables(last)
-            val_str = masi_df["Valeur"].iloc[0] if len(masi_df) else "—"
-            if val_str and val_str != "—":
-                v = float(str(val_str).replace(" ", "").replace(",", "."))
-                if 500 < v < 5000:
-                    return v
-            # Flat rows fallback
-            rows = last.get("rows", last.get("raw_rows", {}))
-            for k, v in rows.items():
-                if ("valeur" in k.lower() or "masi" in k.lower()) and "future" not in k.lower():
-                    try:
-                        num = float(str(v).replace(" ", "").replace(",", "."))
-                        if 500 < num < 5000:
-                            return num
-                    except Exception:
-                        pass
+            _, masi_df = _build_futures_tables(entries[-1])
+            if len(masi_df) > 0:
+                raw = masi_df["Valeur"].iloc[0]
+                if raw and raw != "—":
+                    v = float(str(raw).replace(" ", "").replace(",", "."))
+                    if _valid(v):
+                        return v
         except Exception:
             pass
 
-    # 2. Fall back to Excel/loaded prices
+    # 3. Excel — skip any year values written by bad scrapes
     if prices_df is not None and "MASI20" in prices_df.columns:
         s = prices_df["MASI20"].dropna()
+        s = s[s.apply(_valid)]
         if len(s) > 0:
             return float(s.iloc[-1])
 
@@ -2756,7 +3208,7 @@ def _show_futures_history():
     # ── Table 1: MASI20 FUTURES CONTRACTS ────────────────────────────
     st.markdown("#### 📈 Contrats MASI20 Futures")
     st.dataframe(
-        futures_df.style.applymap(
+        futures_df.style.map(
             lambda v: "color: #ff4b4b" if isinstance(v, str) and v.startswith("-")
                  else ("color: #4CAF50" if isinstance(v, str) and v.startswith("+") else ""),
             subset=["Var. %"] if "Var. %" in futures_df.columns else []
@@ -2817,12 +3269,26 @@ def page_rebalance(prices, volumes):
         return
 
     with st.expander("⚙️ Paramètres d'optimisation", expanded=True):
-        p1, p2, p3, p4 = st.columns(4)
-        liq_frac = p1.slider("Fraction WAL", 0.0, 1.0, LIQ_TARGET_FRAC, 0.05,
-                              help="0=sans contrainte, 1=max liquidité")
-        n_assets = p2.number_input("N actifs cibles", 3, 20, N_ASSETS)
-        liq_meas = p3.selectbox("Mesure liquidité", ["Amihud","AveVol","CVVol"])
-        window   = p4.number_input("Fenêtre (jours)", 60, 756, 252)
+        row1 = st.columns(4)
+        liq_frac = row1[0].slider("Fraction WAL", 0.0, 1.0, LIQ_TARGET_FRAC, 0.05,
+                              help="0 = sans contrainte liquidité, 1 = max liquidité")
+        n_assets = row1[1].number_input("N actifs cibles", 3, 20, N_ASSETS)
+        liq_meas = row1[2].selectbox("Mesure liquidité", ["Amihud","AveVol","CVVol"])
+        window   = row1[3].number_input("Fenêtre (jours)", 60, 756, 252)
+
+        row2 = st.columns(2)
+        vol_max_pct = row2[0].slider(
+            "Volatilité max (% ann.)", 5, 50, int(VOL_MAX_DEFAULT*100), 1,
+            help="Plafond de volatilité annualisée du portefeuille. "
+                 "Si infaisable, la contrainte est automatiquement relâchée."
+        )
+        jump_frac = row2[1].slider(
+            "Exclusion sauts BNS (%)", 0, 50, int(JUMP_WORST_FRAC*100), 5,
+            help="Exclure les X% de stocks les plus 'sautants' selon le score BNS "
+                 "(Barndorff-Nielsen & Shephard). 0 = pas d'exclusion."
+        )
+        vol_max_val  = vol_max_pct / 100.0
+        jump_frac_val = jump_frac / 100.0
 
     run_btn = st.button("🔄 Lancer le rééquilibrage maintenant",
                         type="primary", use_container_width=True)
@@ -2831,7 +3297,9 @@ def page_rebalance(prices, volumes):
         status_box = st.empty()
         def _cb(msg): status_box.info(msg)
         with st.spinner("Optimisation en cours…"):
-            result = run_rebalance(prices, volumes, liq_frac, int(n_assets), _cb)
+            result = run_rebalance(prices, volumes, liq_frac, int(n_assets), _cb,
+                                   vol_max=vol_max_val,
+                                   jump_worst_frac=jump_frac_val)
         status_box.empty()
 
         if "error" in result:
@@ -2840,18 +3308,67 @@ def page_rebalance(prices, volumes):
 
         st.success(f"✅ Rééquilibrage terminé — {result['run_ts']} | {result['n_days']} jours")
 
+        # Jump analysis summary
+        jf = result.get("jump_analysis", {})
+        if jf:
+            excl = [t for t,v in jf.items() if v.get("excluded")]
+            kept = [t for t,v in jf.items() if not v.get("excluded")]
+            with st.expander(f"📉 Analyse des sauts BNS — {len(excl)} exclus / {len(kept)} retenus"):
+                jdf = pd.DataFrame([
+                    {"Ticker": t, "Score BNS": round(v["bns_score"],5),
+                     "Rang": v["rank"], "Exclus": "❌" if v["excluded"] else "✅",
+                     "N obs": v["n_obs"]}
+                    for t,v in sorted(jf.items(), key=lambda x: x[1]["rank"])
+                ])
+                st.dataframe(jdf.style.map(
+                    lambda x: "color:#ff4b4b" if x == "❌" else "color:#4CAF50",
+                    subset=["Exclus"]
+                ), hide_index=True, use_container_width=True)
+
         c1, c2 = st.columns(2)
-        for col, key, label in [(c1,"lasso","Adaptive Lasso + WAL"),
-                                 (c2,"bayes","Bayesian MCMC + WAL")]:
+        for col, key, label in [(c1,"lasso","Adaptive Lasso + WAL + Vol + Sauts"),
+                                 (c2,"bayes","Bayesian MCMC + WAL + Vol + Sauts")]:
             with col:
                 r = result[key]
                 st.markdown(f"**{label}**")
-                m1,m2 = st.columns(2)
+
+                # Row 1: TE and Vol
+                m1, m2 = st.columns(2)
                 m1.metric("TE annualisé", f"{r['te_ann']:.3f}%")
-                m2.metric("WAL atteint", f"{r.get('wal') or '—'}")
+                vol_val = r.get("vol_ann")
+                m2.metric("Volatilité réalisée",
+                          f"{vol_val:.3f}%" if vol_val is not None else "—")
+
+                # Row 2: Vol constraint status and WAL
+                m3, m4 = st.columns(2)
+                vol_sat  = r.get("vol_satisfied")
+                vol_act  = r.get("vol_constraint_active")
+                if vol_sat is True:
+                    vol_label = "✅ Respectée"
+                elif vol_act is False:
+                    vol_label = "⚠️ Relâchée"
+                else:
+                    vol_label = "❌ Dépassée"
+                m3.metric("Contrainte Vol", vol_label)
+                wal_v = r.get("wal")
+                m4.metric("WAL atteint",
+                          f"{wal_v:.4f}" if wal_v is not None else "—")
+
+                # Summary caption
+                min_vol = r.get("min_achievable_vol")
+                vol_req = r.get("vol_max_requested")
+                n_jump  = r.get("n_jumped_excluded", 0)
+                st.caption(
+                    f"Vol min faisable: **{min_vol:.3f}%**  |  "
+                    f"Vol plafond: **{vol_req:.1f}%**  |  "
+                    f"Sauts exclus: **{n_jump}**"
+                    if min_vol is not None and vol_req is not None
+                    else f"Sauts exclus: {n_jump}"
+                )
+
                 df_w = pd.DataFrame([
-                    {"Ticker":t, "Poids(%)":round(v*100,2)}
-                    for t,v in sorted(r["weights"].items(), key=lambda x:-x[1])
+                    {"Ticker": t, "Poids (%)": round(v*100, 2)}
+                    for t, v in sorted(r["weights"].items(), key=lambda x: -x[1])
                 ])
                 st.dataframe(df_w, hide_index=True, use_container_width=True)
 
@@ -3060,8 +3577,8 @@ def page_hedge(prices, meta):
 
 # ── PORTFOLIO TRACKING ────────────────────────────────────────────────────────
 PORTFOLIOS_FILE = RESULTS_DIR / "tracked_portfolios.json"
+_GH_PORTFOLIOS_PATH = "data/tracked_portfolios.json"
 
-# Transaction cost structure (from fees_trades_equity.xlsx)
 FEES = {
     "intermediation_ht": 0.002000,
     "sbvc_ht":           0.001000,
@@ -3070,18 +3587,137 @@ FEES = {
 }
 
 
+def _gh_headers() -> dict | None:
+    try:
+        token = (st.secrets.get("GH_TOKEN")
+                 or st.secrets.get("github", {}).get("token"))
+        if token:
+            return {"Authorization": f"token {token}",
+                    "Accept": "application/vnd.github.v3+json"}
+    except Exception:
+        pass
+    return None
+
+
+def _gh_repo() -> str | None:
+    try:
+        return (st.secrets.get("GH_REPO")
+                or st.secrets.get("github", {}).get("repo"))
+    except Exception:
+        return None
+
+
 def _load_portfolios() -> list[dict]:
+    """Load portfolios: GitHub → local file → session_state."""
+    headers = _gh_headers()
+    repo    = _gh_repo()
+
+    # 1. GitHub API — survives all restarts
+    if headers and repo:
+        try:
+            import base64
+            url  = f"https://api.github.com/repos/{repo}/contents/{_GH_PORTFOLIOS_PATH}"
+            resp = requests.get(url, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                data = json.loads(
+                    base64.b64decode(resp.json()["content"]).decode("utf-8"))
+                if isinstance(data, list):
+                    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+                    PORTFOLIOS_FILE.write_text(
+                        json.dumps(data, indent=2, default=str))
+                    st.session_state["_portfolios_cache"] = data
+                    return data
+        except Exception:
+            pass
+
+    # 2. Local file
     if PORTFOLIOS_FILE.exists():
         try:
-            return json.loads(PORTFOLIOS_FILE.read_text())
+            data = json.loads(PORTFOLIOS_FILE.read_text())
+            if isinstance(data, list):
+                st.session_state["_portfolios_cache"] = data
+                return data
         except Exception:
-            return []
-    return []
+            pass
+
+    # 3. Session state
+    return st.session_state.get("_portfolios_cache", [])
 
 
-def _save_portfolios(portfolios: list[dict]):
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    PORTFOLIOS_FILE.write_text(json.dumps(portfolios, indent=2, default=str))
+def _save_portfolios(portfolios: list[dict]) -> dict:
+    """
+    Save portfolios to all 3 layers. Returns a status dict so callers can show
+    exactly what happened — never silently swallows errors.
+    Status fields: session_state, local_file, github (each: True/False/error_msg)
+    """
+    payload = json.dumps(portfolios, indent=2, default=str)
+    status  = {"session_state": False, "local_file": False, "github": False,
+               "github_error": None, "local_error": None}
+
+    # 1. Session state — always works
+    try:
+        st.session_state["_portfolios_cache"] = portfolios
+        status["session_state"] = True
+    except Exception as e:
+        status["session_state"] = f"error: {e}"
+
+    # 2. Local file
+    try:
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        PORTFOLIOS_FILE.write_text(payload)
+        status["local_file"] = True
+    except Exception as e:
+        status["local_error"] = str(e)[:100]
+
+    # 3. GitHub API
+    headers = _gh_headers()
+    repo    = _gh_repo()
+    if not headers:
+        status["github_error"] = "GH_TOKEN secret not configured"
+        return status
+    if not repo:
+        status["github_error"] = "GH_REPO secret not configured"
+        return status
+
+    try:
+        import base64
+        url      = f"https://api.github.com/repos/{repo}/contents/{_GH_PORTFOLIOS_PATH}"
+        get_resp = requests.get(url, headers=headers, timeout=10)
+
+        if get_resp.status_code == 404:
+            sha = None   # file doesn't exist yet — create it
+        elif get_resp.status_code == 200:
+            sha = get_resp.json().get("sha")
+        elif get_resp.status_code == 401:
+            status["github_error"] = "401 Unauthorized — GH_TOKEN is invalid or expired"
+            return status
+        elif get_resp.status_code == 403:
+            status["github_error"] = (
+                f"403 Forbidden — token lacks 'repo' scope, or "
+                f"GH_REPO '{repo}' is wrong"
+            )
+            return status
+        else:
+            status["github_error"] = f"GET {get_resp.status_code}: {get_resp.text[:120]}"
+            return status
+
+        body: dict = {
+            "message": f"portfolios {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+            "content": base64.b64encode(payload.encode()).decode(),
+            "branch":  "main",
+        }
+        if sha:
+            body["sha"] = sha
+
+        put = requests.put(url, headers=headers, json=body, timeout=15)
+        if put.status_code in (200, 201):
+            status["github"] = True
+        else:
+            status["github_error"] = f"PUT {put.status_code}: {put.text[:200]}"
+    except Exception as e:
+        status["github_error"] = f"exception: {type(e).__name__}: {str(e)[:120]}"
+
+    return status
 
 
 def _compute_transaction_cost(amount_mad: float) -> dict:
@@ -3109,7 +3745,7 @@ def _snapshot_portfolio_nav(portfolio: dict, current_prices: dict[str, float],
     masi_ret   = (masi20_val / masi_start - 1) * 100 \
                  if masi_start and masi_start > 0 and masi20_val else None
     return {
-        "date":       date.today().isoformat(),
+        "date":       datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "nav":        round(nav, 2),
         "pnl_mad":    round(pnl, 2),
         "pnl_pct":    round(pnl_pct, 4),
@@ -3120,10 +3756,108 @@ def _snapshot_portfolio_nav(portfolio: dict, current_prices: dict[str, float],
 
 def page_portfolio_tracking(prices, meta):
     st.title("📊 Suivi de Portefeuilles — Backtesting & Tracking")
-    st.markdown(
-        "Créez et suivez plusieurs portefeuilles basés sur les poids Lasso/Bayes/manuels. "
-        "Comparez chaque portefeuille contre le MASI20 dans le temps."
-    )
+
+    # ── Real-time persistence diagnostic ──────────────────────────────────────
+    headers = _gh_headers()
+    repo    = _gh_repo()
+
+    with st.expander("🔍 Diagnostic persistance GitHub (cliquez pour voir)",
+                     expanded=not bool(headers and repo)):
+        diag_col1, diag_col2 = st.columns(2)
+        with diag_col1:
+            st.markdown("**Secrets Streamlit**")
+            st.write({
+                "GH_TOKEN trouvé":      "✅" if headers else "❌ manquant",
+                "GH_REPO trouvé":       "✅" if repo    else "❌ manquant",
+                "Valeur GH_REPO":       repo or "—",
+            })
+        with diag_col2:
+            st.markdown("**Test de connexion GitHub**")
+            if headers and repo:
+                if st.button("🧪 Tester la lecture/écriture", key="diag_test"):
+                    test_status = _save_portfolios(
+                        st.session_state.get("_portfolios_cache", [])
+                    )
+                    st.write(test_status)
+                    if test_status.get("github") is True:
+                        st.success(
+                            "✅ Lecture & écriture GitHub OK. "
+                            "Les portefeuilles survivront aux redémarrages."
+                        )
+                    else:
+                        st.error(
+                            f"❌ Échec GitHub : "
+                            f"{test_status.get('github_error', 'inconnu')}"
+                        )
+            else:
+                st.warning(
+                    "Configurez GH_TOKEN et GH_REPO dans Streamlit Cloud → "
+                    "Settings → Secrets, format TOML :\n\n"
+                    "```toml\n"
+                    "GH_TOKEN = \"ghp_xxx\"\n"
+                    "GH_REPO = \"Bouain2/MASI20Hedgingfutures\"\n"
+                    "```"
+                )
+
+    # ── Persistence banner ────────────────────────────────────────────────────
+    has_gh = bool(headers and repo)
+    if has_gh:
+        st.success(
+            "✅ **Persistance GitHub active** — vos portefeuilles sont sauvegardés "
+            "dans le dépôt et survivent aux redémarrages."
+        )
+    else:
+        st.error(
+            "⚠️ **Secrets GitHub non configurés** — les portefeuilles seront perdus "
+            "à chaque redémarrage. Configurez `GH_TOKEN` et `GH_REPO` dans "
+            "Streamlit Cloud → Settings → Secrets."
+        )
+        with st.expander("💾 Sauvegarde / Restauration manuelle",
+                         expanded=True):
+            st.markdown(
+                "En attendant la configuration des secrets, exportez vos "
+                "portefeuilles avant chaque fermeture."
+            )
+            portfolios_tmp = st.session_state.get("_portfolios_cache", [])
+
+            if portfolios_tmp:
+                st.download_button(
+                    "⬇️ Télécharger mes portefeuilles (JSON)",
+                    data=json.dumps(portfolios_tmp, indent=2, default=str),
+                    file_name=f"portfolios_{date.today()}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                    key="dl_portfolios",
+                )
+            else:
+                st.info("Aucun portefeuille en session — rien à exporter.")
+
+            # Import button
+            uploaded = st.file_uploader(
+                "⬆️ Restaurer depuis un fichier JSON",
+                type="json",
+                key="ul_portfolios",
+            )
+            if uploaded is not None:
+                try:
+                    restored = json.loads(uploaded.read())
+                    if isinstance(restored, list):
+                        st.session_state["_portfolios_cache"] = restored
+                        # Also write to local file for this session
+                        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+                        PORTFOLIOS_FILE.write_text(
+                            json.dumps(restored, indent=2, default=str))
+                        st.success(
+                            f"✅ {len(restored)} portefeuille(s) restauré(s). "
+                            "Rechargez la page."
+                        )
+                        st.rerun()
+                    else:
+                        st.error("Format invalide — le fichier doit contenir une liste JSON.")
+                except Exception as e:
+                    st.error(f"Erreur de lecture: {e}")
+
+    st.divider()
 
     # ── Fee reference (from fees_trades_equity.xlsx) ─────────────────────────
     with st.expander("💸 Barème de frais BVC (fees_trades_equity.xlsx)", expanded=False):
@@ -3160,11 +3894,7 @@ def page_portfolio_tracking(prices, meta):
             if len(s) > 0:
                 current_prices[t] = float(s.iloc[-1])
 
-    masi20_now = st.session_state.get("masi20_live")
-    if not masi20_now and prices is not None and "MASI20" in prices.columns:
-        s = prices["MASI20"].dropna()
-        if len(s) > 0:
-            masi20_now = float(s.iloc[-1])
+    masi20_now = _get_live_masi20(bvc_session_status(), prices)
 
     st.divider()
 
@@ -3283,7 +4013,7 @@ def page_portfolio_tracking(prices, meta):
                     "holdings":          holdings,
                     "prices_at_creation": {t: current_prices.get(t) for t in holdings},
                     "snapshots": [{
-                        "date":       date.today().isoformat(),
+                        "date":       datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                         "nav":        round(initial_nav, 2),
                         "pnl_mad":    0.0,
                         "pnl_pct":    0.0,
@@ -3306,17 +4036,17 @@ def page_portfolio_tracking(prices, meta):
                     f"({total_fees/pf_budget*100:.3f}%)"
                 )
 
-                df_alloc = pd.DataFrame(alloc_rows)
-                st.dataframe(
-                    df_alloc.style.format({
-                        "Poids (%)":     "{:.3f}",
-                        "Cours (MAD)":   "{:,.2f}",
-                        "Montant (MAD)": "{:,.0f}",
-                        "Quantité":      "{:.4f}",
-                        "Frais (MAD)":   "{:,.0f}",
-                    }),
-                    hide_index=True, use_container_width=True
-                )
+                # Show allocation table with pre-formatted strings (avoids truncation)
+                df_alloc_show = pd.DataFrame([{
+                    "Ticker":        r["Ticker"],
+                    "Société":       r["Société"],
+                    "Poids (%)":     f"{r['Poids (%)']:.2f}%",
+                    "Cours (MAD)":   f"{r['Cours (MAD)']:,.2f}",
+                    "Montant (MAD)": f"{r['Montant (MAD)']:,.0f}",
+                    "Quantité":      f"{r['Quantité']:.2f}",
+                    "Frais (MAD)":   f"{r['Frais (MAD)']:,.0f}",
+                } for r in alloc_rows])
+                st.dataframe(df_alloc_show, hide_index=True, use_container_width=True)
                 st.rerun()
 
     # ════════════════════════════════════════════════════════════════════════
@@ -3335,6 +4065,28 @@ def page_portfolio_tracking(prices, meta):
         masi_ret  = snap_now.get("masi20_ret")
         vs_masi   = (snap_now["pnl_pct"] - masi_ret) if masi_ret is not None else None
 
+        # Compute portfolio beta vs MASI20
+        pf_beta = None
+        if prices is not None and "MASI20" in prices.columns:
+            try:
+                rets_all  = np.log(prices / prices.shift(1)).dropna()
+                r_masi_pf = rets_all["MASI20"].dropna()
+                holdings  = pf.get("holdings", {})
+                tks_held  = [t for t in holdings if t in rets_all.columns and holdings[t] > 0]
+                if tks_held and len(r_masi_pf) > 20:
+                    total_val   = sum(holdings[t] * current_prices.get(t, 0) for t in tks_held)
+                    w_held      = {t: holdings[t] * current_prices.get(t, 0) / total_val
+                                   for t in tks_held if total_val > 0}
+                    r_pf_series = rets_all[tks_held].dot(
+                        pd.Series({t: w_held.get(t, 0) for t in tks_held}))
+                    common_idx  = r_pf_series.index.intersection(r_masi_pf.index)
+                    if len(common_idx) >= 20:
+                        var_m   = float(r_masi_pf.loc[common_idx].var())
+                        cov_pm  = float(r_pf_series.loc[common_idx].cov(r_masi_pf.loc[common_idx]))
+                        pf_beta = round(cov_pm / var_m, 4) if var_m > 0 else None
+            except Exception:
+                pass
+
         with st.expander(
             f"{pnl_color} **{pf['name']}** "
             f"| NAV: {snap_now['nav']:,.0f} MAD "
@@ -3343,114 +4095,103 @@ def page_portfolio_tracking(prices, meta):
             f"| {pf['method']} | {pf['rebalance']}",
             expanded=(idx == 0)
         ):
-            # ── KPI strip ────────────────────────────────────────────────
-            k1, k2, k3, k4, k5, k6 = st.columns(6)
-            k1.metric("NAV actuelle",
-                       f"{snap_now['nav']:,.0f}",
-                       f"{snap_now['pnl_pct']:+.2f}%")
-            k2.metric("P&L (MAD)",
-                       f"{snap_now['pnl_mad']:+,.0f}")
-            k3.metric("MASI20 actuel",
-                       f"{masi20_now:,.2f}" if masi20_now else "—",
-                       f"{masi_ret:+.2f}%" if masi_ret is not None else None)
-            k4.metric("Alpha vs MASI20",
-                       f"{vs_masi:+.2f}%" if vs_masi is not None else "—",
-                       delta_color="normal")
-            k5.metric("Frais cumulés",
-                       f"{pf.get('total_fees_all_time',0):,.0f} MAD")
-            k6.metric("Rééquilibrages",
-                       pf.get("rebalance_count", 0))
+            # ── KPI strip — 2 rows of 4 so values never truncate ─────────
+            r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+            r1c1.metric("NAV actuelle (MAD)",
+                        f"{snap_now['nav']:,.0f}",
+                        f"{snap_now['pnl_pct']:+.2f}%")
+            r1c2.metric("P&L (MAD)",
+                        f"{snap_now['pnl_mad']:+,.0f}")
+            r1c3.metric("MASI20 actuel",
+                        f"{masi20_now:,.2f}" if masi20_now else "—",
+                        f"{masi_ret:+.2f}%" if masi_ret is not None else None)
+            r1c4.metric("Alpha vs MASI20",
+                        f"{vs_masi:+.2f}%" if vs_masi is not None else "—")
+
+            r2c1, r2c2, r2c3, r2c4 = st.columns(4)
+            r2c1.metric("Bêta (β / MASI20)",
+                        f"{pf_beta:.4f}" if pf_beta is not None else "—")
+            r2c2.metric("Frais cumulés (MAD)",
+                        f"{pf.get('total_fees_all_time', 0):,.0f}")
+            r2c3.metric("Rééquilibrages",
+                        str(pf.get("rebalance_count", 0)))
+            r2c4.metric("Capital initial (MAD)",
+                        f"{pf.get('initial_budget', 0):,.0f}")
 
             # ── Tabs inside each portfolio ────────────────────────────────
             pt1, pt2, pt3, pt4 = st.tabs([
-                "📈 Performance", "📋 Positions", "🔄 Rééquilibrer", "🗑️ Supprimer"
+                "📋 Snapshots", "📊 Positions", "🔄 Rééquilibrer", "🗑️ Supprimer"
             ])
 
-            # ── TAB: Performance chart ────────────────────────────────────
+            # ── TAB: Snapshots history (no chart) ─────────────────────────
             with pt1:
                 snaps = pf.get("snapshots", [])
-                if len(snaps) >= 2:
-                    df_snaps = pd.DataFrame(snaps)
-                    df_snaps["date"] = pd.to_datetime(df_snaps["date"])
-                    df_snaps = df_snaps.sort_values("date")
 
-                    fig_perf = go.Figure()
-                    fig_perf.add_scatter(
-                        x=df_snaps["date"], y=df_snaps["pnl_pct"],
-                        name="Portefeuille (%)", mode="lines+markers",
-                        line=dict(color="#C8A951", width=2),
-                        fill="tozeroy",
-                        fillcolor="rgba(200,169,81,0.1)"
-                    )
-                    if "masi20_ret" in df_snaps.columns:
-                        fig_perf.add_scatter(
-                            x=df_snaps["date"], y=df_snaps["masi20_ret"],
-                            name="MASI20 (%)", mode="lines+markers",
-                            line=dict(color="#2196F3", width=2, dash="dot")
-                        )
-                    fig_perf.add_hline(y=0, line_dash="dash", line_color="#666")
-                    fig_perf.update_layout(
-                        template="plotly_dark", height=320,
-                        yaxis_title="Rendement (%)",
-                        legend=dict(orientation="h", y=-0.25),
-                        margin=dict(t=10, b=40)
-                    )
-                    st.plotly_chart(fig_perf, use_container_width=True)
-
-                    # NAV chart
-                    fig_nav = go.Figure()
-                    fig_nav.add_scatter(
-                        x=df_snaps["date"], y=df_snaps["nav"],
-                        name="NAV (MAD)", mode="lines",
-                        line=dict(color="#4CAF50", width=2),
-                        fill="tozeroy", fillcolor="rgba(76,175,80,0.08)"
-                    )
-                    fig_nav.add_hline(
-                        y=pf["initial_nav"], line_dash="dot",
-                        line_color="#aaa",
-                        annotation_text=f"NAV initiale {pf['initial_nav']:,.0f}",
-                        annotation_position="right"
-                    )
-                    fig_nav.update_layout(
-                        template="plotly_dark", height=220,
-                        yaxis_title="MAD", margin=dict(t=5, b=10)
-                    )
-                    st.plotly_chart(fig_nav, use_container_width=True)
-
-                    # Snapshot table
-                    with st.expander("📋 Historique des snapshots"):
-                        df_show = df_snaps[
-                            [c for c in ["date","nav","pnl_mad","pnl_pct",
-                                          "masi20_val","masi20_ret","fees","event"]
-                             if c in df_snaps.columns]
-                        ].copy()
-                        df_show["date"] = df_show["date"].dt.strftime("%d/%m/%Y")
-                        st.dataframe(df_show.style.format({
-                            "nav":        "{:,.0f}",
-                            "pnl_mad":    "{:+,.0f}",
-                            "pnl_pct":    "{:+.3f}%",
-                            "masi20_ret": "{:+.3f}%",
-                            "fees":       "{:,.0f}",
-                        }), hide_index=True, use_container_width=True)
-                else:
-                    st.info("Prenez un snapshot aujourd'hui pour commencer le suivi.")
-
-                # Snapshot button
-                if st.button(f"📸 Prendre un snapshot maintenant",
-                              key=f"snap_{idx}"):
+                # Snapshot button first so it's always visible
+                if st.button("📸 Prendre un snapshot maintenant",
+                             key=f"snap_{idx}", type="primary"):
                     snap = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
-                    snap["fees"] = 0.0
+                    snap["fees"]  = 0.0
                     snap["event"] = "snapshot"
+                    # Always store as full ISO datetime string — no mixing of formats
+                    snap["date"]  = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
                     pf["snapshots"].append(snap)
                     _save_portfolios(portfolios)
                     masi_str = f"{snap['masi20_ret']:+.2f}%" \
                                if snap.get("masi20_ret") is not None else "—"
                     st.success(
-                        f"✅ Snapshot: NAV={snap['nav']:,.0f} MAD · "
+                        f"✅ Snapshot #{len(pf['snapshots'])}: "
+                        f"NAV={snap['nav']:,.0f} MAD · "
                         f"P&L={snap['pnl_pct']:+.2f}% · "
                         f"vs MASI20={masi_str}"
                     )
                     st.rerun()
+
+                st.divider()
+
+                if not snaps:
+                    st.info("Aucun snapshot encore. Cliquez le bouton ci-dessus.")
+                else:
+                    def _parse_snap_date(raw) -> str:
+                        """
+                        Robustly parse any date/datetime string stored in snapshots.
+                        Handles: '2026-05-12', '2026-05-12T14:30:00',
+                                 '12/05/2026', '12/05/2026 14:30', None.
+                        Returns formatted string dd/mm/YYYY HH:MM or dd/mm/YYYY.
+                        """
+                        if raw is None or str(raw).strip() in ("None","nan",""):
+                            return "—"
+                        raw = str(raw).strip()
+                        # Try pandas — handles most ISO and French formats
+                        try:
+                            ts = pd.to_datetime(raw, dayfirst=True, errors="raise")
+                            if pd.isna(ts):
+                                return "—"
+                            if "T" in raw or " " in raw.split("/")[-1]:
+                                return ts.strftime("%d/%m/%Y %H:%M")
+                            return ts.strftime("%d/%m/%Y")
+                        except Exception:
+                            return raw[:16]  # return raw truncated as last resort
+
+                    snap_rows = []
+                    for s in snaps:
+                        snap_rows.append({
+                            "Date":          _parse_snap_date(s.get("date")),
+                            "NAV (MAD)":     f"{s['nav']:,.0f}" if s.get("nav") is not None else "—",
+                            "P&L (MAD)":     f"{s.get('pnl_mad', 0):+,.0f}",
+                            "P&L (%)":       f"{s.get('pnl_pct', 0):+.3f}%",
+                            "MASI20":        f"{s['masi20_val']:,.4f}" if s.get("masi20_val") else "—",
+                            "vs MASI20 (%)": f"{s['masi20_ret']:+.3f}%" if s.get("masi20_ret") is not None else "—",
+                            "Frais (MAD)":   f"{s.get('fees', 0):,.0f}",
+                            "Évènement":     s.get("event", "—"),
+                        })
+
+                    st.dataframe(
+                        pd.DataFrame(snap_rows),
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+
 
             # ── TAB: Current positions ────────────────────────────────────
             with pt2:
@@ -3480,20 +4221,16 @@ def page_portfolio_tracking(prices, meta):
 
                 df_pos = pd.DataFrame(pos_rows)
                 if not df_pos.empty:
-                    st.dataframe(
-                        df_pos.style.format({
-                            "Quantité":      "{:.4f}",
-                            "Px création":   "{:,.2f}",
-                            "Px actuel":     "{:,.2f}",
-                            "Val. actuelle": "{:,.0f}",
-                            "P&L (MAD)":     "{:+,.0f}",
-                            "P&L (%)":       "{:+.2f}%",
-                            "Poids actuel":  "{:.2f}%",
-                        }).background_gradient(subset=["P&L (%)"], cmap="RdYlGn"),
-                        hide_index=True, use_container_width=True
-                    )
+                    df_disp = df_pos.copy()
+                    for _c, _fmt in [("Quantité","{:.4f}"), ("Px création","{:,.2f}"),
+                                     ("Px actuel","{:,.2f}"), ("Val. actuelle","{:,.0f}"),
+                                     ("P&L (MAD)","{:+,.0f}"), ("P&L (%)","{:+.2f}%"),
+                                     ("Poids actuel","{:.2f}%")]:
+                        if _c in df_pos.columns and df_pos[_c].dtype != object:
+                            df_disp[_c] = pd.to_numeric(df_pos[_c], errors="coerce").apply(
+                                lambda v, f=_fmt: f.format(v) if pd.notna(v) else "—")
+                    st.dataframe(df_disp, hide_index=True, use_container_width=True)
 
-                    # Weights drift pie
                     fig_pie = go.Figure(go.Pie(
                         labels=df_pos["Ticker"],
                         values=df_pos["Val. actuelle"],
@@ -3567,20 +4304,21 @@ def page_portfolio_tracking(prices, meta):
                                 "Frais (MAD)":   round(fees, 0),
                                 "Action":        "🟢 Acheter" if qty_diff > 0 else "🔴 Vendre",
                             })
-
                     if rebal_rows:
                         df_rebal = pd.DataFrame(rebal_rows)
-                        st.dataframe(
-                            df_rebal.style.format({
-                                "Quantité curr":  "{:.4f}",
-                                "Quantité cible": "{:.4f}",
-                                "Δ Qté":          "{:+.4f}",
-                                "Prix (MAD)":     "{:,.2f}",
-                                "Δ Montant":      "{:+,.0f}",
-                                "Frais (MAD)":    "{:,.0f}",
-                            }),
-                            hide_index=True, use_container_width=True
-                        )
+                        df_rb = df_rebal.copy()
+                        for _c, _fmt in [
+                            ("Δ Qté",         "{:+.4f}"),
+                            ("Quantité curr",  "{:.4f}"),
+                            ("Quantité cible", "{:.4f}"),
+                            ("Prix (MAD)",     "{:,.2f}"),
+                            ("Δ Montant",      "{:+,.0f}"),
+                            ("Frais (MAD)",    "{:,.0f}"),
+                        ]:
+                            if _c in df_rb.columns and df_rb[_c].dtype != object:
+                                df_rb[_c] = pd.to_numeric(df_rb[_c], errors="coerce").apply(
+                                    lambda v, f=_fmt: f.format(v) if pd.notna(v) else "—")
+                        st.dataframe(df_rb, hide_index=True, use_container_width=True)
 
                         k_fee1, k_fee2, k_fee3 = st.columns(3)
                         k_fee1.metric("Frais rééquilibrage",
@@ -3649,39 +4387,40 @@ def page_portfolio_tracking(prices, meta):
 
         comp_rows = []
         for pf in portfolios:
-            snap = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
+            snap   = _snapshot_portfolio_nav(pf, current_prices, masi20_now)
             masi_r = snap.get("masi20_ret")
             comp_rows.append({
-                "Portefeuille":    pf["name"],
-                "Méthode":         pf["method"],
-                "Rééquilibrage":   pf["rebalance"],
-                "NAV (MAD)":       snap["nav"],
-                "P&L (%)":         snap["pnl_pct"],
-                "MASI20 (%)":      masi_r if masi_r is not None else float("nan"),
-                "Alpha (%)":       round(snap["pnl_pct"] - masi_r, 4)
-                                   if masi_r is not None else float("nan"),
-                "Frais cumulés":   pf.get("total_fees_all_time", 0),
-                "Rééquilibrages":  pf.get("rebalance_count", 0),
-                "Créé le":         pf["created_at"][:10],
+                "Portefeuille":   pf["name"],
+                "Méthode":        pf["method"],
+                "Rééquilibrage":  pf["rebalance"],
+                "NAV (MAD)":      f"{snap['nav']:,.0f}",
+                "P&L (%)": f"{snap['pnl_pct']:+.3f}%",
+                "MASI20 (%)": f"{masi_r:+.3f}%" if masi_r is not None else "—",
+                "Alpha (%)": f"{snap['pnl_pct'] - masi_r:+.3f}%" if masi_r is not None else "—",
+                "Frais cumulés": f"{pf.get('total_fees_all_time', 0):,.0f}",
+                "Rééquilibrages": pf.get("rebalance_count", 0),
+                "Créé le": pf["created_at"][:10],
             })
 
-        df_comp = pd.DataFrame(comp_rows)
-        best_alpha = df_comp["Alpha (%)"].max() if not df_comp.empty else None
+        df_comp    = pd.DataFrame(comp_rows)
+        best_alpha = None
+        try:
+            _alphas = [float(str(r["Alpha (%)"]).replace("%","").replace("+",""))
+                       for r in comp_rows if r["Alpha (%)"] != "—"]
+            if _alphas:
+                best_alpha = max(_alphas)
+        except Exception:
+            pass
 
-        st.dataframe(
-            df_comp.style.format({
-                "NAV (MAD)":     "{:,.0f}",
-                "P&L (%)":       "{:+.3f}%",
-                "MASI20 (%)":    "{:+.3f}%",
-                "Alpha (%)":     "{:+.3f}%",
-                "Frais cumulés": "{:,.0f}",
-            }).background_gradient(subset=["Alpha (%)"], cmap="RdYlGn"),
-            hide_index=True, use_container_width=True
-        )
+        st.dataframe(df_comp, hide_index=True, use_container_width=True)
 
         if best_alpha is not None:
-            best_pf = comp_rows[df_comp["Alpha (%)"].idxmax()]["Portefeuille"]
+            best_pf = next(r["Portefeuille"] for r in comp_rows
+                           if str(r["Alpha (%)"]).replace("+","").replace("%","") == str(best_alpha) 
+                           or r["Alpha (%)"] == f"{best_alpha:+.3f}%")
             sign = "🟢" if best_alpha >= 0 else "🔴"
+            st.markdown(f"{sign} Meilleur alpha : **{best_pf}** avec **{best_alpha:+.3f}%** vs MASI20")
+
             st.markdown(
                 f"{sign} Meilleur alpha : **{best_pf}** avec "
                 f"**{best_alpha:+.3f}%** vs MASI20"
@@ -3841,26 +4580,16 @@ def scrape_bkam_rates_selenium() -> dict:
               "rates": [], "error": None, "method": None}
     try:
         from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
+        # Options replaced by _get_chrome_opts()
+        # Service replaced by _get_chrome_service()
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
-        from webdriver_manager.chrome import ChromeDriverManager
+        # ChromeDriverManager replaced by _get_chrome_service()
         from bs4 import BeautifulSoup
 
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--disable-gpu")
-        opts.add_argument("--window-size=1920,1080")
-        opts.add_argument("--disable-blink-features=AutomationControlled")
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-        opts.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                          "AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36")
-
-        service = Service(ChromeDriverManager().install())
+        opts   = _get_chrome_opts(headless=True)
+        service = _get_chrome_service()
         driver  = webdriver.Chrome(service=service, options=opts)
         driver.execute_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
@@ -4440,17 +5169,43 @@ def price_futures_discrete(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def page_pricer(prices, meta):
-    st.title("📐 Pricer MASI20 Futures")
-    st.caption(
-        "Modèle de pricing discret · Courbe BKAM bootstrap + Nelson-Siegel · "
-        "Dividendes actualisés · Comparaison Théorique vs Marché"
+    st.title("📐 Pricer MASI20 Futures — Modèle Discret")
+    st.markdown(
+        "**Formule :** `F = (S − divAdjustment) × exp(r·T)` "
+        "· Courbe BKAM + Nelson-Siegel · Dividendes actualisés par fenêtre"
     )
 
-    # ── Session status banner ─────────────────────────────────────────────────
-    sess       = bvc_session_status()
-    auto_prices = _get_live_prices(TICKERS, sess)
-    auto_spot   = _get_live_masi20(sess, prices)
+    # ── Session status ────────────────────────────────────────────────────────
+    sess = bvc_session_status()
+    mode_label = "**Prix LIVE**" if sess["is_live"] else "**Clôtures**"
+    if sess["is_live"]:
+        st.success(f"🟢 {sess['message']}  |  {mode_label}")
+    else:
+        st.warning(f"🔴 {sess['message']}  |  {mode_label}")
 
+    # ── Refresh button — updates prices + MASI20 from live_data or Excel ─────
+    col_refresh, col_info = st.columns([1, 3])
+    with col_refresh:
+        if st.button("🔄 Actualiser prix & MASI20",
+                     use_container_width=True, key="pf_refresh_prices"):
+            st.cache_data.clear()
+            st.session_state.pop("masi20_live", None)
+            st.rerun()
+    with col_info:
+        st.caption(
+            "Recharge les prix des 20 actions et la valeur MASI20 depuis "
+            "`live_data/` (si session ouverte) ou les derniers fichiers Excel. "
+            "Utilisez ce bouton avant de prendre un snapshot."
+        )
+    st.divider()
+
+    # ── Load best available prices (live or close, session-aware) ─────────────
+    auto_prices = _get_live_prices(TICKERS, sess)
+
+    # ── Load MASI20 spot from futures scraper JSON (priority) ─────────────────
+    auto_spot = _get_live_masi20(sess, prices)
+
+    # ── Auto-load market futures prices from scraper ───────────────────────────
     scraped_mkt = _get_market_futures_prices()
     mkt_ts      = "—"
     for fname in ["futures_selenium.json", "futures_manual.json"]:
@@ -4459,101 +5214,80 @@ def page_pricer(prices, meta):
             try:
                 entries = json.loads(lf.read_text())
                 if entries:
-                    mkt_ts = entries[-1].get("scrape_ts",
-                                              entries[-1].get("saved_at", "—"))
+                    mkt_ts = entries[-1].get("scrape_ts", entries[-1].get("saved_at", "—"))
                     break
             except Exception:
                 pass
 
-    c_status1, c_status2, c_status3, c_status4 = st.columns([1.5, 1, 1, 1])
-    with c_status1:
-        if sess["is_live"]:
-            st.success(f"🟢 LIVE — {sess['message']}")
-        else:
-            st.info(f"⚪ Clôture — {sess['message']}")
-    with c_status2:
-        st.metric("Spot MASI20",
-                  f"{auto_spot:,.2f}" if auto_spot else "—",
-                  help="Auto-chargé depuis le scraper futures BVC")
-    with c_status3:
-        rates_count = len(st.session_state.get("bkam_rates") or load_bkam_rates() or [])
-        st.metric("Pts courbe BKAM", rates_count)
-    with c_status4:
-        st.metric("Prix marché auto", f"{len(scraped_mkt)}/4",
-                  help=f"Dernière MAJ : {mkt_ts}")
+    # ── Layout: left params | right results ───────────────────────────────────
+    col_params, col_results = st.columns([1, 2])
 
-    st.divider()
+    with col_params:
+        st.subheader("⚙️ Paramètres")
 
-    # ── Pricer tabs — split into 4 clear sections ─────────────────────────────
-    tab_params, tab_prices, tab_compare, tab_dividends = st.tabs([
-        "⚙️ Paramètres",
-        "📊 Prix Théoriques",
-        "📉 Théorique vs Marché",
-        "🌿 Dividendes & Détails",
-    ])
-
-    # ============================================================
-    # TAB 1 — PARAMETERS
-    # ============================================================
-    with tab_params:
-        st.markdown("### Spot & Date")
-        pc1, pc2 = st.columns(2)
-        with pc1:
-            S = st.number_input(
-                "Valeur MASI20 (pts)",
-                min_value=100.0, max_value=5000.0,
-                value=float(auto_spot) if auto_spot else 1319.68,
-                step=0.5, format="%.2f",
-                help="Auto-chargé depuis le scraper BVC futures. Modifiable."
+        # ── MASI20 Spot ──────────────────────────────────────────────────────
+        st.markdown("**Spot MASI20**")
+        spot_src = "scraped" if auto_spot else "défaut"
+        S = st.number_input(
+            "Valeur MASI20 (pts)",
+            min_value=100.0, max_value=5000.0,
+            value=float(auto_spot) if auto_spot else 1319.68,
+            step=0.5, format="%.2f",
+            help="Auto-chargé depuis le scraper BVC futures. Modifiable."
+        )
+        if auto_spot:
+            st.caption(
+                f"📌 Auto ({spot_src}): **{auto_spot:.2f} pts** "
+                f"({'🟢 LIVE' if sess['is_live'] else '⚪ clôture'})"
             )
-            if auto_spot:
-                st.caption(
-                    f"📌 Auto: **{auto_spot:.2f} pts** "
-                    f"({'🟢 LIVE' if sess['is_live'] else '⚪ clôture'})"
-                )
-        with pc2:
-            t0 = st.date_input("Date de valorisation t₀", value=date.today())
 
         st.divider()
 
-        st.markdown("### Courbe de taux BKAM")
-        bkam_col1, bkam_col2 = st.columns([1, 2])
+        # ── Valuation date ───────────────────────────────────────────────────
+        t0 = st.date_input("Date de valorisation t₀", value=date.today())
+
+        st.divider()
+
+        # ── BKAM Rates ───────────────────────────────────────────────────────
+        st.markdown("**Courbe BKAM**")
+        bkam_col1, bkam_col2 = st.columns(2)
         with bkam_col1:
             if st.button("🔄 Scraper BKAM", use_container_width=True, key="bkam_btn"):
                 with st.spinner("Scraping bkam.ma…"):
                     bkam_result = scrape_bkam_rates_selenium()
                 if bkam_result.get("rates"):
-                    st.success(f"✅ {len(bkam_result['rates'])} points")
+                    st.success(f"✅ {len(bkam_result['rates'])} points chargés")
                     st.session_state["bkam_rates"] = bkam_result["rates"]
                 else:
-                    st.error(f"❌ {bkam_result.get('error','Echec')}")
-            if BKAM_LOG.exists() and st.button("🗑️ Purger log", key="purge_bkam",
-                                               use_container_width=True):
-                BKAM_LOG.unlink()
-                st.session_state.pop("bkam_rates", None)
-                st.rerun()
+                    st.error(f"❌ {bkam_result.get('error','Echec')} — courbe de repli utilisée")
 
         rates_raw  = st.session_state.get("bkam_rates") or load_bkam_rates()
         zero_rates = bootstrap_zero_rates(rates_raw) if rates_raw else []
 
         with bkam_col2:
             if rates_raw:
-                is_fallback = (not st.session_state.get("bkam_rates") and not
-                               (BKAM_LOG.exists() and any(
-                                   r.get("rate_pct", 0) > 0.01
-                                   for r in (json.loads(BKAM_LOG.read_text())[-1].get("rates", [])
-                                             if BKAM_LOG.exists() else []))))
+                # Detect if we're using the hardcoded fallback
+                is_fallback = not st.session_state.get("bkam_rates") and \
+                              not (BKAM_LOG.exists() and any(
+                                  r.get("rate_pct", 0) > 0.01
+                                  for r in (json.loads(BKAM_LOG.read_text())[-1].get("rates", [])
+                                            if BKAM_LOG.exists() else [])))
                 src_lbl = ("🟢 BKAM live" if st.session_state.get("bkam_rates")
                            else "🟡 Repli xlsm 03/04/2026" if is_fallback
                            else "⚪ Log BKAM")
-                m1, m2 = st.columns(2)
-                m1.metric("Points de courbe", len(rates_raw))
-                m2.metric("Source", src_lbl)
+                st.metric("Points de courbe", len(rates_raw))
+                st.caption(f"Source: {src_lbl}")
                 if is_fallback:
-                    st.warning("⚠️ Cliquez 🔄 pour rafraîchir avec les taux actuels.")
+                    st.warning("⚠️ Taux BKAM du 03/04/2026 utilisés — cliquez 🔄 pour rafraîchir.")
+                # Button to purge a bad log
+                if BKAM_LOG.exists() and st.button("🗑️ Purger log BKAM", key="purge_bkam"):
+                    BKAM_LOG.unlink()
+                    st.session_state.pop("bkam_rates", None)
+                    st.rerun()
 
+        # Show par vs zero curves
         if zero_rates:
-            with st.expander("📈 Visualiser la courbe BKAM (par & zéro Nelson-Siegel)"):
+            with st.expander("📈 Courbe BKAM — par & zéro Nelson-Siegel", expanded=False):
                 df_curve = pd.DataFrame([{
                     "Échéance":      r["label"],
                     "T (ans)":       round(r["maturity_years"], 4),
@@ -4567,257 +5301,260 @@ def page_pricer(prices, meta):
                 fig_yc.add_trace(go.Scatter(
                     x=df_curve["T (ans)"], y=df_curve["Taux par (%)"],
                     name="Taux par (BKAM)", mode="lines+markers",
-                    line=dict(color="#C8A951", width=2), marker=dict(size=8)))
+                    line=dict(color="#C8A951", width=2), marker=dict(size=7)))
                 fig_yc.add_trace(go.Scatter(
                     x=df_curve["T (ans)"], y=df_curve["Taux zéro (%)"],
                     name="Taux zéro (NS)", mode="lines+markers",
                     line=dict(color="#2196F3", width=2, dash="dot"),
-                    marker=dict(size=8, symbol="diamond")))
+                    marker=dict(size=7, symbol="diamond")))
                 fig_yc.update_layout(
-                    template="plotly_dark", height=300,
+                    template="plotly_dark", height=240,
                     xaxis_title="Maturité (ans)", yaxis_title="Taux (%)",
-                    legend=dict(orientation="h", y=-0.25),
-                    margin=dict(t=10, b=55), paper_bgcolor="#0d1117",
-                    plot_bgcolor="#0d1117")
+                    legend=dict(orientation="h", y=-0.4),
+                    margin=dict(t=5, b=55))
                 st.plotly_chart(fig_yc, use_container_width=True)
+
+                if len(zero_rates) >= 2:
+                    fwd_rows = []
+                    for i in range(len(zero_rates) - 1):
+                        T1  = zero_rates[i]["maturity_years"]
+                        T2  = zero_rates[i+1]["maturity_years"]
+                        DF1 = zero_rates[i]["discount_factor"]
+                        DF2 = zero_rates[i+1]["discount_factor"]
+                        dt  = T2 - T1
+                        if dt > 0 and DF2 > 0 and DF1 > 0:
+                            import math as _m
+                            fwd = (_m.log(DF1) - _m.log(DF2)) / dt
+                            fwd_rows.append({
+                                "Période":      f"{T1:.2f}→{T2:.2f} ans",
+                                "Taux fwd (%)": round(fwd * 100, 4),
+                            })
+                    if fwd_rows:
+                        st.markdown("**Taux forward implicites**")
+                        df_fwd = pd.DataFrame(fwd_rows)
+                        fig_fwd = go.Figure(go.Bar(
+                            x=df_fwd["Période"], y=df_fwd["Taux fwd (%)"],
+                            marker_color="#FF5722",
+                            text=df_fwd["Taux fwd (%)"].round(4).astype(str) + "%",
+                            textposition="outside"))
+                        fig_fwd.update_layout(
+                            template="plotly_dark", height=200,
+                            yaxis_title="Taux fwd (%)", margin=dict(t=5, b=5))
+                        st.plotly_chart(fig_fwd, use_container_width=True)
 
         st.divider()
 
-        st.markdown("### Cours des composants MASI20")
-        st.caption(
-            "💡 Source : " + (
-                "`live_data/<ticker>_live.json` (session ouverte)"
+        # ── Component stock prices (session-aware auto-fill) ──────────────────
+        with st.expander(
+            f"💰 Cours composants ({'🟢 LIVE' if sess['is_live'] else '⚪ clôture'})",
+            expanded=False
+        ):
+            src_note = (
+                "Source : `live_data/<ticker>_live.json` (session ouverte)"
                 if sess["is_live"]
-                else "dernière clôture Excel  `data/<ticker>.xlsx`"
-            ) + "  ·  Repli : xlsm 03/04/2026  ·  Modifiables ci-dessous"
-        )
+                else "Source : dernière clôture Excel  `data/<ticker>.xlsx`"
+            )
+            st.caption(src_note + "  ·  Repli : xlsm 03/04/2026")
 
-        edited_prices: dict[str, float] = {}
-        cols_px = st.columns(4)
-        for i, t in enumerate(TICKERS):
-            with cols_px[i % 4]:
-                edited_prices[t] = st.number_input(
-                    t, min_value=0.01,
-                    value=float(auto_prices.get(t, 100.0)),
-                    format="%.2f", key=f"pricer_px_{t}",
-                    label_visibility="visible"
-                )
+            edited_prices: dict[str, float] = {}
+            cols_px = st.columns(4)
+            for i, t in enumerate(TICKERS):
+                with cols_px[i % 4]:
+                    edited_prices[t] = st.number_input(
+                        t, min_value=0.01,
+                        value=float(auto_prices.get(t, 100.0)),
+                        format="%.2f", key=f"pricer_px_{t}"
+                    )
 
-        # Persist for other tabs
-        st.session_state["_pricer_S"]      = S
-        st.session_state["_pricer_t0"]     = t0
-        st.session_state["_pricer_zero"]   = zero_rates
-        st.session_state["_pricer_pxs"]    = edited_prices
+    # ── Results panel ──────────────────────────────────────────────────────────
+    with col_results:
+        st.subheader("📊 Prix Théoriques — Contrats MASI20 Futures")
 
-    # Pull state from tab 1 for downstream tabs
-    S            = st.session_state.get("_pricer_S", S if auto_spot else 1319.68)
-    t0_dt        = st.session_state.get("_pricer_t0", date.today())
-    zero_rates   = st.session_state.get("_pricer_zero", zero_rates)
-    edited_prices= st.session_state.get("_pricer_pxs", {})
+        if not zero_rates:
+            st.warning("Chargez la courbe BKAM pour calculer les prix théoriques.")
+            return
 
-    # Compute pricer once for all tabs
-    pricer_rows: list[dict] = []
-    res_by_label: dict[str, dict] = {}
-    if zero_rates:
+        t0_dt = t0
+
+        # ── Price all 4 contracts ─────────────────────────────────────────────
+        pricer_rows: list[dict] = []
+        res_by_label: dict[str, dict] = {}
+
         for label, expiry in FUTURES_EXPIRIES.items():
             T = (expiry - t0_dt).days / 365.0
             if T <= 0:
+                st.warning(f"MASI20 FUTURE {label} a expiré — ignoré.")
                 continue
             z   = interpolate_zero_rate(zero_rates, T)
             res = price_futures_discrete(S, T, expiry, z, edited_prices, t0_dt, zero_rates)
             res_by_label[label] = res
+
+            # Number of dividends included for this contract
             n_div_included = sum(1 for r in res["div_rows"] if r.get("Statut") == "inclus")
+
             pricer_rows.append({
-                "Contrat":     f"MASI20 {label}",
-                "Expiry":      expiry.strftime("%d/%m/%Y"),
-                "T (ans)":     round(T, 4),
-                "r (%)":       round(res["r_cont"], 4),
-                "S":           round(S, 2),
-                "Div Adj":     round(res["PV_div"], 6),
-                "S - DivAdj":  round(res["S_net"], 4),
-                "exp(r*T)":    round(res["carry"], 6),
-                "F Theorique": round(res["F_discrete"], 2),
-                "N div":       n_div_included,
+                "Contrat":       f"MASI20 {label}",
+                "Expiry":        expiry.strftime("%d/%m/%Y"),
+                "T (ans)":       round(T, 4),
+                "r (%)":         round(res["r_cont"], 4),   # continuous zero rate in %
+                "S":             round(S, 2),
+                "Div Adj":       round(res["PV_div"], 6),
+                "S - DivAdj":    round(res["S_net"], 4),
+                "exp(r*T)":      round(res["carry"], 6),    # must be > 1
+                "F Theorique":   round(res["F_discrete"], 2),
+                "N div":         n_div_included,
             })
 
-    # ============================================================
-    # TAB 2 — THEORETICAL PRICES
-    # ============================================================
-    with tab_prices:
-        if not zero_rates:
-            st.warning("⚠️ Chargez la courbe BKAM dans l'onglet Paramètres pour calculer.")
-        elif not pricer_rows:
-            st.warning("Aucun contrat actif (toutes expiries dépassées ?).")
+        df_prices = pd.DataFrame(pricer_rows)
+
+        # Pre-format as strings to avoid pandas Styler silently dropping formats
+        df_display = pd.DataFrame({
+            "Contrat":      df_prices["Contrat"],
+            "Expiry":       df_prices["Expiry"],
+            "T (ans)":      df_prices["T (ans)"].map("{:.4f}".format),
+            "r (%)":        df_prices["r (%)"].map("{:.4f}".format),
+            "S":            df_prices["S"].map("{:,.2f}".format),
+            "Div Adj":      df_prices["Div Adj"].map("{:.6f}".format),
+            "S - DivAdj":   df_prices["S - DivAdj"].map("{:,.4f}".format),
+            "exp(r*T)":     df_prices["exp(r*T)"].map("{:.6f}".format),
+            "F Theorique":  df_prices["F Theorique"].map("{:,.2f}".format),
+            "N div":        df_prices["N div"],
+        })
+        st.dataframe(df_display, hide_index=True, use_container_width=True)
+
+        # Note explaining why Sep/Dec/Mar divAdj look similar
+        st.caption(
+            "ℹ️ Les contrats Sep26/Dec26/Mar27 incluent le même ensemble de dividendes "
+            "(tous les ex-dates ≤ Sep 18) — le divAdj diffère uniquement par l'actualisation "
+            "exp(−r·tᵢ) avec r légèrement différent. Affichage à 6 décimales pour voir la différence."
+        )
+
+        # ── Comparison: Théorique vs Marché (auto from scraper) ───────────────
+        st.divider()
+        st.markdown("#### 📉 Comparaison Théorique vs Marché")
+
+        # Show scraper timestamp and auto-fill status
+        n_scraped = len(scraped_mkt)
+        if n_scraped > 0:
+            st.success(
+                f"✅ {n_scraped} prix marché chargés automatiquement depuis le scraper BVC  "
+                f"·  Mise à jour : **{mkt_ts}**  ·  Modifiables ci-dessous"
+            )
         else:
-            # Display KPI metrics row
-            k1, k2, k3, k4 = st.columns(4)
-            for i, row in enumerate(pricer_rows[:4]):
-                col = [k1,k2,k3,k4][i]
-                col.metric(
-                    row["Contrat"].replace("MASI20 ",""),
-                    f"{row['F Theorique']:,.2f}",
-                    f"T = {row['T (ans)']:.3f} ans · r = {row['r (%)']:.2f}%"
+            st.info("ℹ️ Aucun prix marché scraped — lancez le Scraper BVC (onglet 🤖) puis revenez ici.")
+
+        # Editable market price inputs, pre-filled from scraper
+        mkt_cols = st.columns(4)
+        mkt_prices: dict[str, float] = {}
+        for i, label in enumerate(FUTURES_EXPIRIES):
+            auto_mkt = scraped_mkt.get(label, 0.0)
+            with mkt_cols[i]:
+                mkt_prices[label] = st.number_input(
+                    f"F {label} (marché)",
+                    min_value=0.0,
+                    value=float(auto_mkt),
+                    step=0.5, format="%.2f",
+                    key=f"mkt_{label}",
+                    help="Auto-chargé depuis scraper BVC · 0 = non disponible"
                 )
 
-            st.divider()
-
-            df_prices = pd.DataFrame(pricer_rows)
-            df_display = pd.DataFrame({
-                "Contrat":      df_prices["Contrat"],
-                "Expiry":       df_prices["Expiry"],
-                "T (ans)":      df_prices["T (ans)"].map("{:.4f}".format),
-                "r (%)":        df_prices["r (%)"].map("{:.4f}".format),
-                "S":            df_prices["S"].map("{:,.2f}".format),
-                "Div Adj":      df_prices["Div Adj"].map("{:.6f}".format),
-                "S - DivAdj":   df_prices["S - DivAdj"].map("{:,.4f}".format),
-                "exp(r*T)":     df_prices["exp(r*T)"].map("{:.6f}".format),
-                "F Theorique":  df_prices["F Theorique"].map("{:,.2f}".format),
-                "N div":        df_prices["N div"],
+        # Comparison table
+        comp_rows = []
+        for row in pricer_rows:
+            label = row["Contrat"].replace("MASI20 ", "")
+            F_th  = row["F Theorique"]
+            F_mkt = mkt_prices.get(label, 0.0)
+            base  = F_mkt - F_th if F_mkt > 0 else None
+            comp_rows.append({
+                "Contrat":     row["Contrat"],
+                "Expiry":      row["Expiry"],
+                "F Theorique": round(F_th, 2),
+                "F Marche":    round(F_mkt, 2) if F_mkt > 0 else "—",
+                "Base (pts)":  round(base, 2)              if base is not None else "—",
+                "Base (%)":    round(base / F_th * 100, 4) if base is not None else "—",
+                "Signal":      ("📈 Surévalué"  if base and base > 2 else
+                                "📉 Sous-évalué" if base and base < -2 else
+                                "✅ Fair value"  if base is not None else "—"),
             })
-            st.dataframe(df_display, hide_index=True, use_container_width=True)
 
-            with st.expander("ℹ️ Pourquoi divAdj ≈ identique pour Sep/Dec/Mar ?"):
-                st.markdown(
-                    "Tous les ex-dividendes MASI20 2026 tombent avant le **19/09/2026**. "
-                    "Sep26, Dec26 et Mar27 incluent donc le même ensemble de dividendes. "
-                    "Le divAdj diffère uniquement par l'actualisation `exp(−r·tᵢ)` "
-                    "(r variant légèrement) — affichage à 6 décimales pour voir la différence."
-                )
+        df_comp = pd.DataFrame(comp_rows)
 
-    # ============================================================
-    # TAB 3 — THEORETICAL vs MARKET (with explicit signal)
-    # ============================================================
-    with tab_compare:
-        if not pricer_rows:
-            st.warning("⚠️ Calculez d'abord les prix théoriques dans l'onglet précédent.")
-        else:
-            st.markdown("### Prix marché des futures (auto-chargés)")
-            n_scraped = len(scraped_mkt)
-            if n_scraped > 0:
-                st.success(
-                    f"✅ {n_scraped} prix scrapped depuis BVC · "
-                    f"MAJ **{mkt_ts}** · Modifiables ci-dessous"
-                )
-            else:
-                st.info("ℹ️ Aucun prix marché — lancez le Scraper BVC puis revenez ici.")
+        def _color_base(val):
+            if not isinstance(val, (int, float)):
+                return ""
+            return "color: #ff4b4b" if val < 0 else "color: #4CAF50" if val > 0 else ""
 
-            mkt_cols = st.columns(4)
-            mkt_prices: dict[str, float] = {}
-            for i, label in enumerate(FUTURES_EXPIRIES):
-                auto_mkt = scraped_mkt.get(label, 0.0)
-                with mkt_cols[i]:
-                    mkt_prices[label] = st.number_input(
-                        f"F {label} marché",
-                        min_value=0.0,
-                        value=float(auto_mkt),
-                        step=0.5, format="%.2f",
-                        key=f"mkt_{label}",
-                    )
+        st.dataframe(
+            df_comp.style.map(
+                _color_base,
+                subset=["Base (pts)", "Base (%)"]
+                if "Base (pts)" in df_comp.columns else []
+            ),
+            hide_index=True, use_container_width=True
+        )
 
-            st.divider()
-            st.markdown("### Comparaison & signaux de trading")
-            st.caption(
-                "**Base = F Marché − F Théorique**.  "
-                "Base positive ⇒ le marché paie une prime sur la valeur théorique "
-                "(**futures surévalués** ⇒ vendre les futures, acheter le panier répliqué).  "
-                "Base négative ⇒ futures **sous-évalués** ⇒ acheter les futures, vendre le panier."
+        # ── Dividend breakdown per contract ────────────────────────────────────
+        st.divider()
+        st.markdown("#### 🌿 Détail dividendes inclus par contrat")
+        sel_contract = st.selectbox(
+            "Sélectionner un contrat",
+            options=list(FUTURES_EXPIRIES.keys()),
+            format_func=lambda x: (
+                f"MASI20 {x} ({FUTURES_EXPIRIES[x].strftime('%d/%m/%Y')}) "
+                f"— {sum(1 for r in res_by_label.get(x,{}).get('div_rows',[]) if r.get('Statut')=='inclus')} div."
+            ),
+            key="div_detail_sel"
+        )
+        res_sel = res_by_label.get(sel_contract)
+        if res_sel is None:
+            expiry_sel = FUTURES_EXPIRIES[sel_contract]
+            T_sel  = (expiry_sel - t0_dt).days / 365.0
+            z_sel  = interpolate_zero_rate(zero_rates, T_sel) if T_sel > 0 else 0.0
+            res_sel = price_futures_discrete(S, T_sel, expiry_sel, z_sel,
+                                             edited_prices, t0_dt, zero_rates)
+
+        c_da, c_sn, c_f = st.columns(3)
+        c_da.metric("divAdjustment", f"{res_sel['PV_div']:.6f} pts")
+        c_sn.metric("S net (S − divAdj)", f"{res_sel['S_net']:.4f} pts")
+        c_f.metric("F Theorique", f"{res_sel['F_discrete']:,.2f} pts")
+
+        if res_sel["div_rows"]:
+            df_div = pd.DataFrame(res_sel["div_rows"])
+            # Sort: included first, then excluded
+            status_order = {"inclus": 0, "exclu (passé)": 1, "exclu (après expiry)": 2}
+            if "Statut" in df_div.columns:
+                df_div["_ord"] = df_div["Statut"].map(status_order).fillna(9)
+                df_div = df_div.sort_values("_ord").drop(columns=["_ord"])
+
+            def _style_div_row(row):
+                if row.get("Statut", "") == "inclus":
+                    return ["background-color: rgba(76,175,80,0.12)"] * len(row)
+                return ["color: #666"] * len(row)
+
+            fmt: dict = {}
+            for col in df_div.columns:
+                if col in ("Cours (MAD)", "Div (MAD)"):
+                    fmt[col] = "{:,.2f}"
+                elif col in ("t_i (ans)", "r_cont (%)"):
+                    fmt[col] = lambda x: f"{x:.4f}" if isinstance(x, float) else x
+                elif col in ("di×exp(−r×ti)",):
+                    fmt[col] = lambda x: f"{x:.6f}" if isinstance(x, float) else x
+                elif col in ("Nᵢ×di_disc", "Nᵢ (float sh.)"):
+                    fmt[col] = lambda x: f"{x:,.0f}" if isinstance(x, float) else x
+
+            st.dataframe(
+                df_div.style.apply(_style_div_row, axis=1).format(fmt),
+                hide_index=True, use_container_width=True
             )
 
-            comp_rows = []
-            for row in pricer_rows:
-                label = row["Contrat"].replace("MASI20 ", "")
-                F_th  = row["F Theorique"]
-                F_mkt = mkt_prices.get(label, 0.0)
-                base  = F_mkt - F_th if F_mkt > 0 else None
-
-                if base is None:
-                    signal = "— Pas de prix marché"
-                elif base > 5:
-                    signal = "🔴 Vendre futures (surévalués)"
-                elif base > 2:
-                    signal = "🟠 Surévaluation modérée"
-                elif base < -5:
-                    signal = "🟢 Acheter futures (sous-évalués)"
-                elif base < -2:
-                    signal = "🟡 Sous-évaluation modérée"
-                else:
-                    signal = "✅ Fair value (±2 pts)"
-
-                comp_rows.append({
-                    "Contrat":     row["Contrat"],
-                    "Expiry":      row["Expiry"],
-                    "F Théorique": f"{F_th:,.2f}",
-                    "F Marché":    f"{F_mkt:,.2f}" if F_mkt > 0 else "—",
-                    "Base (pts)":  f"{base:+.2f}"  if base is not None else "—",
-                    "Base (%)":    f"{base/F_th*100:+.3f}%" if base is not None else "—",
-                    "Signal":      signal,
-                })
-
-            st.dataframe(pd.DataFrame(comp_rows),
-                         hide_index=True, use_container_width=True)
-
-    # ============================================================
-    # TAB 4 — DIVIDENDS & METHODOLOGY
-    # ============================================================
-    with tab_dividends:
-        if not pricer_rows:
-            st.warning("⚠️ Calculez d'abord les prix théoriques.")
-        else:
-            st.markdown("### Détail des dividendes par contrat")
-            sel_contract = st.selectbox(
-                "Sélectionner un contrat",
-                options=list(FUTURES_EXPIRIES.keys()),
-                format_func=lambda x: (
-                    f"MASI20 {x} ({FUTURES_EXPIRIES[x].strftime('%d/%m/%Y')}) — "
-                    f"{sum(1 for r in res_by_label.get(x,{}).get('div_rows',[]) if r.get('Statut')=='inclus')} dividendes inclus"
-                ),
-                key="div_detail_sel",
-            )
-            res_sel = res_by_label.get(sel_contract)
-
-            if res_sel:
-                c_da, c_sn, c_f = st.columns(3)
-                c_da.metric("divAdjustment", f"{res_sel['PV_div']:.6f} pts")
-                c_sn.metric("S net (S − divAdj)", f"{res_sel['S_net']:.4f} pts")
-                c_f.metric("F Théorique", f"{res_sel['F_discrete']:,.2f} pts")
-
-                if res_sel["div_rows"]:
-                    df_div = pd.DataFrame(res_sel["div_rows"])
-                    status_order = {"inclus": 0, "exclu (passé)": 1, "exclu (après expiry)": 2}
-                    if "Statut" in df_div.columns:
-                        df_div["_ord"] = df_div["Statut"].map(status_order).fillna(9)
-                        df_div = df_div.sort_values("_ord").drop(columns=["_ord"])
-
-                    def _style_div_row(row):
-                        if row.get("Statut", "") == "inclus":
-                            return ["background-color: rgba(76,175,80,0.10)"] * len(row)
-                        return ["color: #6e7681"] * len(row)
-
-                    fmt: dict = {}
-                    for col in df_div.columns:
-                        if col in ("Cours (MAD)", "Div (MAD)"):
-                            fmt[col] = "{:,.2f}"
-                        elif col in ("t_i (ans)", "r_cont (%)"):
-                            fmt[col] = lambda x: f"{x:.4f}" if isinstance(x, float) else x
-                        elif col in ("di×exp(−r×ti)",):
-                            fmt[col] = lambda x: f"{x:.6f}" if isinstance(x, float) else x
-                        elif col in ("Nᵢ×di_disc", "Nᵢ (float sh.)"):
-                            fmt[col] = lambda x: f"{x:,.0f}" if isinstance(x, float) else x
-
-                    st.dataframe(
-                        df_div.style.apply(_style_div_row, axis=1).format(fmt),
-                        hide_index=True, use_container_width=True
-                    )
-
-            st.divider()
-            st.markdown("### 📖 Formule complète & hypothèses")
-
+        # ── Formula expander ──────────────────────────────────────────────────
+        with st.expander("📖 Formule complète & hypothèses"):
             z_ex      = interpolate_zero_rate(zero_rates, 0.5) if zero_rates else 0.025
             ns_params = zero_rates[0].get("ns_params", {}) if zero_rates else {}
             ns_str    = (
-                f"β₀={ns_params.get('beta0',0):.5f} · "
-                f"β₁={ns_params.get('beta1',0):.5f} · "
-                f"β₂={ns_params.get('beta2',0):.5f} · "
+                f"β₀={ns_params.get('beta0',0):.5f}  "
+                f"β₁={ns_params.get('beta1',0):.5f}  "
+                f"β₂={ns_params.get('beta2',0):.5f}  "
                 f"τ={ns_params.get('tau',0):.4f}"
             ) if ns_params else "*(paramètres non encore estimés)*"
 
@@ -4835,9 +5572,10 @@ r(T) = β₀ + β₁·φ(T/τ) + β₂·[φ(T/τ) − e^(−T/τ)]    φ(x) = (1
 ```
 {ns_str}
 
-**Étape 3 — Modèle discret**
+**Étape 3 — Modèle discret (VBA exact)**
 ```
-divAdjustment = S × SUMPRODUCT(Nᵢ × dᵢ × exp(−r·tᵢ)) / SUMPRODUCT(Nᵢ × Pᵢ)
+divAdjustment = S × SUMPRODUCT(Nᵢ × dᵢ × exp(−r·tᵢ))
+                    / SUMPRODUCT(Nᵢ × Pᵢ)
 
 F = (S − divAdjustment) × exp(r × T)
 ```
@@ -4845,20 +5583,33 @@ F = (S − divAdjustment) × exp(r × T)
 | Paramètre | Valeur |
 |---|---|
 | Spot S | **{S:,.2f}** pts {'🟢 LIVE' if sess['is_live'] else '⚪ clôture'} |
+| Source S | Scraper BVC futures (MASI20 Valeur) |
 | t₀ | **{t0_dt.strftime('%d/%m/%Y')}** |
 | z_NS(6 mois) | **{z_ex*100:.4f}%** |
 | Source taux | BKAM · Bootstrap + Nelson-Siegel |
-""")
+| Prix composants | {'live_data/ 🟢' if sess['is_live'] else 'data/*.xlsx ⚪'} |
+| Prix marché futures | Scraper BVC futures (Cours Réf. / Dernier) |
 
+> **Pourquoi divAdj ≈ identique pour Sep/Dec/Mar ?**  
+> Tous les ex-dividendes MASI20 2026 tombent avant le 19/09/2026.  
+> Donc Sep26, Dec26 et Mar27 incluent exactement le même ensemble de 18 stocks.  
+> Le divAdj diffère uniquement par l'actualisation exp(−r·tᵢ), r variant de ≈2.22% à ≈2.23%  
+> — soit ~0.001 pt d'écart, visible à 6 décimales. C'est mathématiquement correct.
+""")
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  TOMORROW'S SIGNAL — ARIMA-GARCH + Kalman Filter
+#  Compact trader view. Place this block ABOVE `def main():`.
 # ═════════════════════════════════════════════════════════════════════════════
+
 
 def _arima_garch_next_day_proba(returns: pd.Series,
                                  window: int = 250,
                                  refit_every: int = 20) -> dict:
-    """Rolling ARIMA(1,0,1)-GARCH(1,1). Returns P(up) + history."""
+    """
+    Rolling ARIMA(1,0,1)-GARCH(1,1). Returns next-day P(up) plus the full
+    historical probability series for accuracy computation.
+    """
     try:
         from statsmodels.tsa.arima.model import ARIMA
         from arch import arch_model
@@ -4896,6 +5647,7 @@ def _arima_garch_next_day_proba(returns: pd.Series,
         except Exception:
             continue
 
+    # One-step ahead = tomorrow's signal
     try:
         if arima_fit is not None and garch_fit is not None:
             mu_fc = float(arima_fit.forecast(steps=1).iloc[0]) / 100.0
@@ -4911,7 +5663,9 @@ def _arima_garch_next_day_proba(returns: pd.Series,
 
 
 def _kalman_next_day_proba(prices: pd.Series) -> dict:
-    """2D Kalman filter on log-prices. Returns P(up) + history."""
+    """
+    2D Kalman filter on log-prices. Returns next-day P(up) plus history.
+    """
     try:
         from filterpy.kalman import KalmanFilter
     except ImportError:
@@ -4948,7 +5702,15 @@ def _kalman_next_day_proba(prices: pd.Series) -> dict:
 
 def _compute_directional_accuracy(history: list[dict],
                                    price_series: pd.Series) -> dict:
-    """Walk probability history vs realised moves. Returns bull/bear/overall acc."""
+    """
+    Walk the probability history alongside realised next-day moves and tally
+    bull-vs-bear hit rates.
+
+    bull_acc = P(actual ↑ | model said ↑)
+    bear_acc = P(actual ↓ | model said ↓)
+    overall  = (bull_correct + bear_correct) / total predictions
+    threshold= realised base rate of up-days in the prediction window
+    """
     if not history:
         return {"bull_acc": None, "bear_acc": None, "overall": None,
                 "n_bull": 0, "n_bear": 0, "threshold": 0.5}
@@ -4981,9 +5743,9 @@ def _compute_directional_accuracy(history: list[dict],
     return {
         "bull_acc": float(bull_acc) if bull_acc is not None else None,
         "bear_acc": float(bear_acc) if bear_acc is not None else None,
-        "overall":  float(overall)  if overall  is not None else None,
-        "n_bull":   n_bull,
-        "n_bear":   n_bear,
+        "overall": float(overall) if overall is not None else None,
+        "n_bull": n_bull,
+        "n_bear": n_bear,
         "threshold": threshold,
     }
 
@@ -5002,12 +5764,16 @@ def _confidence_label(proba: float, threshold: float) -> str:
 
 def page_tomorrow_signal(prices, meta):
     """
-    Directional signal page — ARIMA-GARCH + Kalman models predict whether
-    the MASI20 will close higher or lower tomorrow versus today's close.
+    Compact directional signal page for the market-making desk.
+    Three tables only — no charts, no parameters, no walls of text.
+      1. Tomorrow's signal (MASI20, the two models)
+      2. Historical accuracy (MASI20, the two models)
+      3. Per-stock signal + accuracy on the MCMC-selected hedge components
     """
-    st.title("🎯 Signal pour demain — Prédiction de clôture MASI20")
+    st.title("🎯 Tomorrow's Signal")
+    st.caption("Probabilité directionnelle pour la prochaine séance MASI20.")
 
-    # ── Required libs ─────────────────────────────────────────────────────────
+    # Required libs
     missing = []
     for pkg in ["statsmodels", "arch", "filterpy"]:
         try:
@@ -5028,50 +5794,18 @@ def page_tomorrow_signal(prices, meta):
         st.warning(f"Seulement {len(masi)} jours de MASI20 — minimum 280 requis.")
         return
 
-    # ── Reference values ─────────────────────────────────────────────────────
-    last_date  = masi.index[-1]
-    last_close = float(masi.iloc[-1])
-    sess       = bvc_session_status()
-    live_masi  = _get_live_masi20(sess, prices)
-    today_val  = live_masi if live_masi else last_close
-
-    # ── Header box: what we're predicting ─────────────────────────────────────
-    st.markdown("### 🎯 Question : la clôture **de demain** sera-t-elle plus haute ou plus basse que la clôture **d'aujourd'hui** ?")
-
-    h1, h2, h3 = st.columns(3)
-    h1.metric(
-        "Dernière clôture connue",
-        f"{last_close:,.2f} pts",
-        f"📅 {last_date.strftime('%d/%m/%Y')}",
-    )
-    h2.metric(
-        "MASI20 (live ou clôture)",
-        f"{today_val:,.2f} pts" if today_val else "—",
-        ("🟢 LIVE" if sess['is_live'] else "⚪ clôture"),
-    )
-    h3.metric(
-        "Prochaine séance prédite",
-        (last_date + pd.Timedelta(days=1)).strftime("%d/%m/%Y"),
-        "vs aujourd'hui",
-    )
-
-    st.divider()
-
+    # ── Compute MASI20 signals ───────────────────────────────────────────────
     with st.spinner("Calcul ARIMA-GARCH + Kalman sur MASI20…"):
-        ret_masi   = np.log(masi / masi.shift(1)).dropna()
-        res_arima  = _arima_garch_next_day_proba(ret_masi)
+        ret_masi = np.log(masi / masi.shift(1)).dropna()
+        res_arima = _arima_garch_next_day_proba(ret_masi)
         res_kalman = _kalman_next_day_proba(masi)
-        acc_arima  = _compute_directional_accuracy(res_arima.get("history", []), masi)
+        acc_arima = _compute_directional_accuracy(res_arima.get("history", []), masi)
         acc_kalman = _compute_directional_accuracy(res_kalman.get("history", []), masi)
 
-    # ── TABLE 1: Tomorrow's signal ────────────────────────────────────────────
-    st.subheader("📡 Signal — direction prédite pour demain")
-    st.caption(
-        f"**Ce que les modèles disent :** la clôture du **"
-        f"{(last_date + pd.Timedelta(days=1)).strftime('%d/%m/%Y')}** "
-        f"sera-t-elle supérieure (↑) ou inférieure (↓) à "
-        f"**{last_close:,.2f} pts** (clôture du {last_date.strftime('%d/%m/%Y')}) ?"
-    )
+    # ════════════════════════════════════════════════════════════════════════
+    #  TABLE 1 — TOMORROW'S SIGNAL ON MASI20
+    # ════════════════════════════════════════════════════════════════════════
+    st.subheader("📡 Signal pour demain — MASI20")
 
     sig_rows = []
     for name, res, acc in [("ARIMA-GARCH", res_arima, acc_arima),
@@ -5080,34 +5814,23 @@ def page_tomorrow_signal(prices, meta):
         if p is None:
             continue
         thr = acc["threshold"]
-        direction = "↑ HAUSSIER (clôture demain > aujourd'hui)" if p > thr \
-                    else "↓ BAISSIER (clôture demain < aujourd'hui)"
         sig_rows.append({
-            "Modèle":     name,
+            "Modèle": name,
             "P(↑) demain": f"{p*100:.2f}%",
-            "Direction prédite": direction,
-            "Confiance":  _confidence_label(p, thr),
-            "Seuil neutre": f"{thr*100:.1f}%",
+            "Direction": "↑ Haussier" if p > thr else "↓ Baissier",
+            "Confiance": _confidence_label(p, thr),
         })
 
     if sig_rows:
         st.dataframe(pd.DataFrame(sig_rows),
                      hide_index=True, use_container_width=True)
-        st.caption(
-            "💡 **P(↑) demain** = probabilité estimée que la clôture de la prochaine "
-            "séance soit supérieure à celle d'aujourd'hui. "
-            "**Seuil neutre** = taux historique de séances haussières dans la fenêtre. "
-            "Si P(↑) > seuil → signal haussier ; sinon baissier."
-        )
     else:
         st.warning("Aucun signal produit.")
 
-    # ── TABLE 2: Historical accuracy ──────────────────────────────────────────
-    st.subheader("📊 Performance historique des modèles — MASI20")
-    st.caption(
-        "Précision = % des prédictions correctes sur les séances passées. "
-        "Une valeur > 50% indique que le modèle bat le hasard."
-    )
+    # ════════════════════════════════════════════════════════════════════════
+    #  TABLE 2 — HISTORICAL ACCURACY ON MASI20
+    # ════════════════════════════════════════════════════════════════════════
+    st.subheader("📊 Performance historique — MASI20")
 
     acc_rows = []
     for name, acc in [("ARIMA-GARCH", acc_arima), ("Kalman", acc_kalman)]:
@@ -5115,12 +5838,10 @@ def page_tomorrow_signal(prices, meta):
             continue
         acc_rows.append({
             "Modèle": name,
-            "Précision haussière (↑)":
-                (f"{acc['bull_acc']*100:.1f}%  (n={acc['n_bull']})"
-                 if acc["bull_acc"] is not None else "—"),
-            "Précision baissière (↓)":
-                (f"{acc['bear_acc']*100:.1f}%  (n={acc['n_bear']})"
-                 if acc["bear_acc"] is not None else "—"),
+            "Précision haussière": (f"{acc['bull_acc']*100:.1f}%  (n={acc['n_bull']})"
+                                     if acc["bull_acc"] is not None else "—"),
+            "Précision baissière": (f"{acc['bear_acc']*100:.1f}%  (n={acc['n_bear']})"
+                                     if acc["bear_acc"] is not None else "—"),
             "Précision globale": f"{acc['overall']*100:.1f}%",
         })
 
@@ -5128,23 +5849,18 @@ def page_tomorrow_signal(prices, meta):
         st.dataframe(pd.DataFrame(acc_rows),
                      hide_index=True, use_container_width=True)
 
-    # ── TABLE 3: Per-stock signals (MCMC components) ──────────────────────────
+    # ════════════════════════════════════════════════════════════════════════
+    #  TABLE 3 — MCMC PORTFOLIO COMPONENTS
+    # ════════════════════════════════════════════════════════════════════════
     latest = load_latest()
     mcmc_w = latest["bayes"]["weights"] if latest else {}
 
     if not mcmc_w:
-        st.info(
-            "💡 Lancez un rééquilibrage **Bayes** dans ⚙️ Rééquilibrage pour "
-            "afficher les signaux par composant du portefeuille de couverture."
-        )
+        st.info("Lancez un rééquilibrage Bayes dans **⚙️ Rééquilibrage** pour "
+                "afficher les signaux par composant du portefeuille de couverture.")
         return
 
-    st.subheader("🛡️ Signal par composant du portefeuille MCMC")
-    st.caption(
-        "Les modèles sont appliqués à chaque action du portefeuille de "
-        "couverture Bayes — utile pour identifier les composants qui pourraient "
-        "tirer le portefeuille demain."
-    )
+    st.subheader("🛡️ Signal et précision par composant — Portefeuille MCMC")
 
     with st.spinner(f"Calcul des modèles sur {len(mcmc_w)} composants…"):
         per_stock_rows = []
@@ -5155,12 +5871,11 @@ def page_tomorrow_signal(prices, meta):
             if len(s) < 280:
                 per_stock_rows.append({
                     "Ticker": ticker,
-                    "Poids (%)":   f"{w*100:.2f}%",
-                    "Dernier cours": f"{float(s.iloc[-1]):,.2f}" if len(s) > 0 else "—",
-                    "ARIMA P(↑)":  "—",
-                    "ARIMA précis. ↑/↓": "—",
+                    "Poids (%)": f"{w*100:.2f}%",
+                    "ARIMA P(↑)": "—",
+                    "ARIMA précis. ↑ / ↓": "—",
                     "Kalman P(↑)": "—",
-                    "Kalman précis. ↑/↓": "—",
+                    "Kalman précis. ↑ / ↓": "—",
                 })
                 continue
 
@@ -5179,25 +5894,20 @@ def page_tomorrow_signal(prices, meta):
 
             per_stock_rows.append({
                 "Ticker": ticker,
-                "Poids (%)":   f"{w*100:.2f}%",
-                "Dernier cours": f"{float(s.iloc[-1]):,.2f}",
-                "ARIMA P(↑)":  (f"{r_a['proba']*100:.1f}%"
-                                if r_a.get("proba") is not None else "—"),
-                "ARIMA précis. ↑/↓": _fmt_acc(a_a),
+                "Poids (%)": f"{w*100:.2f}%",
+                "ARIMA P(↑)": (f"{r_a['proba']*100:.1f}%"
+                               if r_a.get("proba") is not None else "—"),
+                "ARIMA précis. ↑ / ↓": _fmt_acc(a_a),
                 "Kalman P(↑)": (f"{r_k['proba']*100:.1f}%"
                                 if r_k.get("proba") is not None else "—"),
-                "Kalman précis. ↑/↓": _fmt_acc(a_k),
+                "Kalman précis. ↑ / ↓": _fmt_acc(a_k),
             })
 
     if per_stock_rows:
         st.dataframe(pd.DataFrame(per_stock_rows),
                      hide_index=True, use_container_width=True)
-        st.caption(
-            "💡 **Précision ↑/↓** = précision haussière / précision baissière "
-            "sur l'historique de chaque action."
-        )
-
-
+        st.caption("Précision affichée comme : haussière / baissière.")
+          
 def main():
     st.set_page_config(
         page_title="MASI20 Hedge Platform",
@@ -5208,133 +5918,14 @@ def main():
 
     st.markdown("""
     <style>
-    /* ── Global background & typography ─────────────────────────────── */
-    .stApp {
-        background: linear-gradient(180deg, #0a0e14 0%, #0d1117 100%);
-        color: #e6edf3;
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    }
-
-    /* ── Headers — gold accent with subtle shadow ────────────────────── */
-    h1 { color: #C8A951 !important; font-weight: 700; letter-spacing: -0.02em;
-         border-bottom: 2px solid rgba(200,169,81,0.25); padding-bottom: 12px;
-         margin-bottom: 24px !important; }
-    h2 { color: #C8A951 !important; font-weight: 600; margin-top: 28px !important;
-         margin-bottom: 14px !important; }
-    h3 { color: #d4b04a !important; font-weight: 500; font-size: 1.15rem !important; }
-    h4 { color: #a8a8a8 !important; font-weight: 500; font-size: 1.0rem !important;
-         text-transform: uppercase; letter-spacing: 0.05em; }
-
-    /* ── Buttons — primary gold with hover effect ───────────────────── */
-    .stButton>button {
-        background: linear-gradient(135deg, #C8A951 0%, #b4983f 100%);
-        color: #0d1117;
-        font-weight: 600;
-        border: none;
-        border-radius: 8px;
-        padding: 10px 20px;
-        transition: all 0.2s ease;
-        box-shadow: 0 2px 6px rgba(200,169,81,0.2);
-    }
-    .stButton>button:hover {
-        background: linear-gradient(135deg, #d4b04a 0%, #c8a951 100%);
-        transform: translateY(-1px);
-        box-shadow: 0 4px 10px rgba(200,169,81,0.35);
-    }
-    .stDownloadButton>button { background: #2196F3; color: white; }
-
-    /* ── Sidebar — darker, with subtle border ────────────────────────── */
-    div[data-testid="stSidebar"] {
-        background: #0a0e14;
-        border-right: 1px solid #1f2937;
-    }
-    div[data-testid="stSidebar"] h2 { color: #C8A951 !important; }
-
-    /* ── Metric cards — elevated, professional ───────────────────────── */
-    div[data-testid="stMetric"] {
-        background: linear-gradient(135deg, #161b22 0%, #1c2128 100%);
-        border-radius: 10px;
-        padding: 14px 18px;
-        border: 1px solid #30363d;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.3);
-        transition: border-color 0.2s ease;
-    }
-    div[data-testid="stMetric"]:hover { border-color: #C8A951; }
-    div[data-testid="stMetric"] label {
-        color: #8b949e !important;
-        font-size: 0.78rem !important;
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
-        font-weight: 500 !important;
-    }
-    div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
-        color: #e6edf3 !important;
-        font-weight: 700 !important;
-        font-size: 1.7rem !important;
-    }
-
-    /* ── Expanders & tabs ─────────────────────────────────────────────── */
-    div[data-testid="stExpander"] {
-        background: #161b22;
-        border-radius: 8px;
-        border: 1px solid #30363d;
-    }
-    div[data-testid="stExpander"] summary {
-        color: #C8A951 !important;
-        font-weight: 500 !important;
-    }
-    button[data-baseweb="tab"] {
-        background: transparent !important;
-        color: #8b949e !important;
-        border: none !important;
-        font-weight: 500 !important;
-        padding: 10px 18px !important;
-    }
-    button[data-baseweb="tab"][aria-selected="true"] {
-        color: #C8A951 !important;
-        border-bottom: 2px solid #C8A951 !important;
-    }
-
-    /* ── Dataframes — clean borders ──────────────────────────────────── */
-    div[data-testid="stDataFrame"] {
-        border-radius: 8px;
-        border: 1px solid #30363d;
-        overflow: hidden;
-    }
-
-    /* ── Input fields ────────────────────────────────────────────────── */
-    div[data-baseweb="select"], div[data-baseweb="input"] {
-        background: #0d1117 !important;
-        border-radius: 6px;
-    }
-    .stNumberInput input, .stTextInput input {
-        background: #0d1117 !important;
-        color: #e6edf3 !important;
-        border: 1px solid #30363d !important;
-    }
-    .stNumberInput input:focus, .stTextInput input:focus {
-        border-color: #C8A951 !important;
-        box-shadow: 0 0 0 2px rgba(200,169,81,0.15) !important;
-    }
-
-    /* ── Alerts ──────────────────────────────────────────────────────── */
-    div[data-testid="stAlert"] { border-radius: 8px; border-width: 1px; }
-
-    /* ── Dividers ────────────────────────────────────────────────────── */
-    hr {
-        border-top: 1px solid #1f2937 !important;
-        margin: 1.5rem 0 !important;
-    }
-
-    /* ── Tables in dataframes ────────────────────────────────────────── */
-    .stDataFrame [data-testid="stTable"] th {
-        background: #1c2128 !important;
-        color: #C8A951 !important;
-        font-weight: 600;
-        text-transform: uppercase;
-        font-size: 0.78rem;
-        letter-spacing: 0.05em;
-    }
+    .stApp { background:#0d1117; color:#c9d1d9; }
+    h1,h2,h3 { color:#C8A951 !important; }
+    .stButton>button { background:#C8A951; color:#0d1117; font-weight:700;
+                       border:none; border-radius:6px; }
+    .stButton>button:hover { background:#d4b04a; }
+    div[data-testid="stSidebar"] { background:#161b22; }
+    .stMetric { background:#161b22; border-radius:8px; padding:10px;
+                border:1px solid #30363d; }
     </style>""", unsafe_allow_html=True)
 
     # ── Sidebar ──────────────────────────────────────────────────────────────
@@ -5350,7 +5941,7 @@ def main():
             "🛡️ Calculateur Couverture",
             "📂 Suivi Portefeuilles",
             "📐 Pricer Futures",
-            "🎯 Signal Demain",
+            "🎯 Tomorrow's Signal",
             "💧 Liquidité WAL",
         ])
         st.divider()
@@ -5393,8 +5984,8 @@ Ou utilisez le **Scraper BVC** pour télécharger les données.
         page_portfolio_tracking(prices, meta)
     elif page == "📐 Pricer Futures":
         page_pricer(prices, meta)
-    elif page == "🎯 Signal Demain":
-        page_tomorrow_signal(prices, meta)
+    elif page == "🎯 Tomorrow's Signal":      # ← ADD THESE 2 LINES
+        page_tomorrow_signal(prices, meta)  
     elif page == "💧 Liquidité WAL":
         page_liquidity()
 
