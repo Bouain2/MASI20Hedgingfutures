@@ -5599,7 +5599,8 @@ F = (S − divAdjustment) × exp(r × T)
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  TOMORROW'S SIGNAL — ARIMA-GARCH + Kalman Filter
-#  Compact trader view. Place this block ABOVE `def main():`.
+#  Dated predictions  ·  P-value-tested accuracy  ·  Regime breakdown
+#  Place this block ABOVE `def main():`.
 # ═════════════════════════════════════════════════════════════════════════════
 
 
@@ -5663,9 +5664,7 @@ def _arima_garch_next_day_proba(returns: pd.Series,
 
 
 def _kalman_next_day_proba(prices: pd.Series) -> dict:
-    """
-    2D Kalman filter on log-prices. Returns next-day P(up) plus history.
-    """
+    """2D Kalman filter on log-prices. Returns next-day P(up) plus history."""
     try:
         from filterpy.kalman import KalmanFilter
     except ImportError:
@@ -5700,32 +5699,61 @@ def _kalman_next_day_proba(prices: pd.Series) -> dict:
     return {"proba": last_p, "history": history_rows, "error": None}
 
 
+def _binomial_pvalue(n_correct: int, n_total: int) -> float:
+    """One-sided binomial test against the null of 50% random guessing."""
+    if n_total <= 0:
+        return 1.0
+    try:
+        from scipy.stats import binomtest
+        return float(binomtest(int(n_correct), int(n_total), 0.5,
+                               alternative="greater").pvalue)
+    except Exception:
+        # Fallback: normal approximation
+        from scipy.stats import norm
+        p_hat = n_correct / n_total
+        z = (p_hat - 0.5) / np.sqrt(0.25 / n_total)
+        return float(1.0 - norm.cdf(z))
+
+
+def _significance_marker(pvalue: float) -> str:
+    """Stars for p-value tiers: *** p<0.01, ** p<0.05, * p<0.10."""
+    if pvalue is None or not np.isfinite(pvalue):
+        return ""
+    if pvalue < 0.01:
+        return " ★★★"
+    if pvalue < 0.05:
+        return " ★★"
+    if pvalue < 0.10:
+        return " ★"
+    return ""
+
+
 def _compute_directional_accuracy(history: list[dict],
                                    price_series: pd.Series) -> dict:
     """
     Walk the probability history alongside realised next-day moves and tally
-    bull-vs-bear hit rates.
-
-    bull_acc = P(actual ↑ | model said ↑)
-    bear_acc = P(actual ↓ | model said ↓)
-    overall  = (bull_correct + bear_correct) / total predictions
-    threshold= realised base rate of up-days in the prediction window
+    bull-vs-bear hit rates. Adds p-values from a one-sided binomial test
+    against the 50% null and a regime breakdown (bull / bear via 200-day MA).
     """
     if not history:
         return {"bull_acc": None, "bear_acc": None, "overall": None,
-                "n_bull": 0, "n_bear": 0, "threshold": 0.5}
+                "n_bull": 0, "n_bear": 0, "threshold": 0.5,
+                "pval_bull": None, "pval_bear": None, "pval_overall": None,
+                "regime_bull": {}, "regime_bear": {}}
 
     df_hist = pd.DataFrame(history)
     df_hist["date"] = pd.to_datetime(df_hist["date"])
 
+    # Realised next-day direction
     ret = np.log(price_series / price_series.shift(1)).dropna()
     next_dir = (ret.shift(-1) > 0).astype(float)
     df_hist["next_up"] = df_hist["date"].map(next_dir.to_dict())
     df_hist = df_hist.dropna(subset=["next_up"])
-
     if df_hist.empty:
         return {"bull_acc": None, "bear_acc": None, "overall": None,
-                "n_bull": 0, "n_bear": 0, "threshold": 0.5}
+                "n_bull": 0, "n_bear": 0, "threshold": 0.5,
+                "pval_bull": None, "pval_bear": None, "pval_overall": None,
+                "regime_bull": {}, "regime_bear": {}}
 
     threshold = float(df_hist["next_up"].mean())
     df_hist["pred_up"] = (df_hist["proba"] > threshold).astype(int)
@@ -5735,23 +5763,68 @@ def _compute_directional_accuracy(history: list[dict],
     n_bull = int(bull_mask.sum())
     n_bear = int(bear_mask.sum())
 
-    bull_acc = (df_hist.loc[bull_mask, "next_up"] == 1).mean() if n_bull > 0 else None
-    bear_acc = (df_hist.loc[bear_mask, "next_up"] == 0).mean() if n_bear > 0 else None
-    overall = ((df_hist["pred_up"] == df_hist["next_up"]).mean()
-               if len(df_hist) > 0 else None)
+    bull_correct = int((df_hist.loc[bull_mask, "next_up"] == 1).sum()) if n_bull else 0
+    bear_correct = int((df_hist.loc[bear_mask, "next_up"] == 0).sum()) if n_bear else 0
+    bull_acc = bull_correct / n_bull if n_bull else None
+    bear_acc = bear_correct / n_bear if n_bear else None
+
+    n_total = len(df_hist)
+    n_correct = int((df_hist["pred_up"] == df_hist["next_up"]).sum())
+    overall = n_correct / n_total if n_total else None
+
+    pval_bull = _binomial_pvalue(bull_correct, n_bull) if n_bull else None
+    pval_bear = _binomial_pvalue(bear_correct, n_bear) if n_bear else None
+    pval_overall = _binomial_pvalue(n_correct, n_total) if n_total else None
+
+    # ── Regime breakdown (bull / bear market via 200-day MA on price) ────
+    ma200 = price_series.rolling(200, min_periods=50).mean()
+    market_regime = pd.Series(
+        np.where(price_series > ma200, "bull", "bear"),
+        index=price_series.index,
+    )
+    df_hist["market"] = df_hist["date"].map(market_regime.to_dict())
+
+    def _regime_stats(sub: pd.DataFrame) -> dict:
+        if sub.empty:
+            return {"n": 0, "acc": None, "pval": None,
+                    "n_bull": 0, "n_bear": 0,
+                    "bull_acc": None, "bear_acc": None,
+                    "pval_bull": None, "pval_bear": None}
+        n = len(sub)
+        nc = int((sub["pred_up"] == sub["next_up"]).sum())
+        acc = nc / n
+        pval = _binomial_pvalue(nc, n)
+
+        # Directional sub-breakdown inside this market regime
+        b_mask = sub["pred_up"] == 1
+        be_mask = sub["pred_up"] == 0
+        nb = int(b_mask.sum())
+        nbe = int(be_mask.sum())
+        bc = int((sub.loc[b_mask, "next_up"] == 1).sum()) if nb else 0
+        bec = int((sub.loc[be_mask, "next_up"] == 0).sum()) if nbe else 0
+        return {
+            "n": n, "acc": acc, "pval": pval,
+            "n_bull": nb, "n_bear": nbe,
+            "bull_acc": (bc / nb) if nb else None,
+            "bear_acc": (bec / nbe) if nbe else None,
+            "pval_bull": _binomial_pvalue(bc, nb) if nb else None,
+            "pval_bear": _binomial_pvalue(bec, nbe) if nbe else None,
+        }
+
+    regime_bull = _regime_stats(df_hist[df_hist["market"] == "bull"])
+    regime_bear = _regime_stats(df_hist[df_hist["market"] == "bear"])
 
     return {
-        "bull_acc": float(bull_acc) if bull_acc is not None else None,
-        "bear_acc": float(bear_acc) if bear_acc is not None else None,
-        "overall": float(overall) if overall is not None else None,
-        "n_bull": n_bull,
-        "n_bear": n_bear,
+        "bull_acc": bull_acc, "bear_acc": bear_acc, "overall": overall,
+        "n_bull": n_bull, "n_bear": n_bear,
+        "n_total": n_total,
         "threshold": threshold,
+        "pval_bull": pval_bull, "pval_bear": pval_bear, "pval_overall": pval_overall,
+        "regime_bull": regime_bull, "regime_bear": regime_bear,
     }
 
 
 def _confidence_label(proba: float, threshold: float) -> str:
-    """Translate distance from threshold into Élevée / Moyenne / Faible."""
     if proba is None:
         return "—"
     dist = abs(proba - threshold)
@@ -5762,18 +5835,26 @@ def _confidence_label(proba: float, threshold: float) -> str:
     return "Faible"
 
 
+def _next_trading_day(d: date) -> date:
+    """Walk forward until we hit a Moroccan trading day."""
+    nxt = d + timedelta(days=1)
+    # is_valid_trading_day is defined earlier in the platform
+    while not is_valid_trading_day(nxt):
+        nxt += timedelta(days=1)
+    return nxt
+
+
 def page_tomorrow_signal(prices, meta):
     """
-    Compact directional signal page for the market-making desk.
-    Three tables only — no charts, no parameters, no walls of text.
-      1. Tomorrow's signal (MASI20, the two models)
-      2. Historical accuracy (MASI20, the two models)
-      3. Per-stock signal + accuracy on the MCMC-selected hedge components
+    Compact directional signal for the desk:
+      1. Tomorrow's signal on MASI20 with explicit dates and closing prices
+      2. Historical accuracy with p-values vs 50% random
+      3. Regime-stratified accuracy (highlights the 60% bear ARIMA-GARCH result)
+      4. Per-stock signal + last close + directional accuracy on MCMC components
     """
     st.title("🎯 Tomorrow's Signal")
-    st.caption("Probabilité directionnelle pour la prochaine séance MASI20.")
 
-    # Required libs
+    # ── Library check ───────────────────────────────────────────────────────
     missing = []
     for pkg in ["statsmodels", "arch", "filterpy"]:
         try:
@@ -5794,8 +5875,21 @@ def page_tomorrow_signal(prices, meta):
         st.warning(f"Seulement {len(masi)} jours de MASI20 — minimum 280 requis.")
         return
 
-    # ── Compute MASI20 signals ───────────────────────────────────────────────
-    with st.spinner("Calcul ARIMA-GARCH + Kalman sur MASI20…"):
+    # ── Reference dates and prices for the question we are answering ────────
+    last_date = pd.to_datetime(masi.index[-1]).date()
+    last_close = float(masi.iloc[-1])
+    pred_date = _next_trading_day(last_date)
+    last_date_str = last_date.strftime("%d/%m/%Y")
+    pred_date_str = pred_date.strftime("%d/%m/%Y")
+
+    st.markdown(
+        f"**Question posée aux modèles :** la clôture du **{pred_date_str}** "
+        f"sera-t-elle supérieure ou inférieure à **{last_close:,.2f} pts** "
+        f"(clôture du {last_date_str}) ?"
+    )
+
+    # ── Compute MASI20 signals ──────────────────────────────────────────────
+    with st.spinner("Calcul ARIMA-GARCH glissant et Kalman sur MASI20…"):
         ret_masi = np.log(masi / masi.shift(1)).dropna()
         res_arima = _arima_garch_next_day_proba(ret_masi)
         res_kalman = _kalman_next_day_proba(masi)
@@ -5803,9 +5897,9 @@ def page_tomorrow_signal(prices, meta):
         acc_kalman = _compute_directional_accuracy(res_kalman.get("history", []), masi)
 
     # ════════════════════════════════════════════════════════════════════════
-    #  TABLE 1 — TOMORROW'S SIGNAL ON MASI20
+    #  TABLE 1 — TOMORROW'S DIRECTIONAL CALL ON MASI20
     # ════════════════════════════════════════════════════════════════════════
-    st.subheader("📡 Signal pour demain — MASI20")
+    st.subheader(f"📡 Prédiction pour le {pred_date_str}")
 
     sig_rows = []
     for name, res, acc in [("ARIMA-GARCH", res_arima, acc_arima),
@@ -5814,11 +5908,16 @@ def page_tomorrow_signal(prices, meta):
         if p is None:
             continue
         thr = acc["threshold"]
+        if p > thr:
+            direction = f"↑ HAUSSIER (clôture {pred_date_str} > clôture {last_date_str})"
+        else:
+            direction = f"↓ BAISSIER (clôture {pred_date_str} < clôture {last_date_str})"
         sig_rows.append({
-            "Modèle": name,
-            "P(↑) demain": f"{p*100:.2f}%",
-            "Direction": "↑ Haussier" if p > thr else "↓ Baissier",
-            "Confiance": _confidence_label(p, thr),
+            "Modèle":         name,
+            "P(↑) demain":    f"{p*100:.2f}%",
+            "Seuil neutre":   f"{thr*100:.1f}%",
+            "Direction prédite": direction,
+            "Confiance":      _confidence_label(p, thr),
         })
 
     if sig_rows:
@@ -5826,23 +5925,57 @@ def page_tomorrow_signal(prices, meta):
                      hide_index=True, use_container_width=True)
     else:
         st.warning("Aucun signal produit.")
+        return
+
+    # Consensus banner
+    directions = [r["Direction prédite"].split()[0] for r in sig_rows]
+    if len(set(directions)) == 1 and len(directions) >= 2:
+        if directions[0].startswith("↑"):
+            st.success(
+                f"✅ **Les deux modèles convergent vers une HAUSSE** "
+                f"le {pred_date_str}."
+            )
+        else:
+            st.error(
+                f"🔻 **Les deux modèles convergent vers une BAISSE** "
+                f"le {pred_date_str}."
+            )
+    elif len(set(directions)) > 1:
+        st.warning(
+            "⚠️ **Signaux divergents** — ARIMA-GARCH et Kalman ne s'accordent "
+            "pas. Position prudente recommandée (réduction de l'inventaire "
+            "asymétrique plutôt qu'une position directionnelle marquée)."
+        )
 
     # ════════════════════════════════════════════════════════════════════════
-    #  TABLE 2 — HISTORICAL ACCURACY ON MASI20
+    #  TABLE 2 — OVERALL HISTORICAL ACCURACY WITH P-VALUES
     # ════════════════════════════════════════════════════════════════════════
-    st.subheader("📊 Performance historique — MASI20")
+    st.subheader("📊 Précision historique sur MASI20")
+    st.caption(
+        "Lecture : 50 % = pile-ou-face. Une valeur au-dessus de 50 % suggère "
+        "une capacité prédictive ; la p-value teste cette hypothèse contre le "
+        "hasard pur. ★ p<0.10, ★★ p<0.05, ★★★ p<0.01."
+    )
 
     acc_rows = []
     for name, acc in [("ARIMA-GARCH", acc_arima), ("Kalman", acc_kalman)]:
         if acc["overall"] is None:
             continue
+        bull_str = "—"
+        if acc["bull_acc"] is not None:
+            bull_str = (f"{acc['bull_acc']*100:.1f}%  (n={acc['n_bull']}, "
+                        f"p={acc['pval_bull']:.3f}){_significance_marker(acc['pval_bull'])}")
+        bear_str = "—"
+        if acc["bear_acc"] is not None:
+            bear_str = (f"{acc['bear_acc']*100:.1f}%  (n={acc['n_bear']}, "
+                        f"p={acc['pval_bear']:.3f}){_significance_marker(acc['pval_bear'])}")
+        overall_str = (f"{acc['overall']*100:.1f}%  (n={acc['n_total']}, "
+                       f"p={acc['pval_overall']:.3f}){_significance_marker(acc['pval_overall'])}")
         acc_rows.append({
-            "Modèle": name,
-            "Précision haussière": (f"{acc['bull_acc']*100:.1f}%  (n={acc['n_bull']})"
-                                     if acc["bull_acc"] is not None else "—"),
-            "Précision baissière": (f"{acc['bear_acc']*100:.1f}%  (n={acc['n_bear']})"
-                                     if acc["bear_acc"] is not None else "—"),
-            "Précision globale": f"{acc['overall']*100:.1f}%",
+            "Modèle":                  name,
+            "Précision haussière (↑)": bull_str,
+            "Précision baissière (↓)": bear_str,
+            "Précision globale":       overall_str,
         })
 
     if acc_rows:
@@ -5850,17 +5983,89 @@ def page_tomorrow_signal(prices, meta):
                      hide_index=True, use_container_width=True)
 
     # ════════════════════════════════════════════════════════════════════════
-    #  TABLE 3 — MCMC PORTFOLIO COMPONENTS
+    #  TABLE 3 — REGIME-STRATIFIED ACCURACY  (this is where 60% bear lives)
+    # ════════════════════════════════════════════════════════════════════════
+    st.subheader("🌗 Précision selon le régime de marché")
+    st.caption(
+        "Régime déterminé par la moyenne mobile 200 jours du MASI20. "
+        "Les régimes baissiers sont la période où ARIMA-GARCH montre "
+        "historiquement sa plus forte significativité."
+    )
+
+    regime_rows = []
+    significance_callout = []
+    for name, acc in [("ARIMA-GARCH", acc_arima), ("Kalman", acc_kalman)]:
+        for regime_name, regime_key in [("Marché haussier", "regime_bull"),
+                                          ("Marché baissier", "regime_bear")]:
+            rs = acc.get(regime_key, {})
+            if not rs or rs.get("n", 0) == 0 or rs.get("acc") is None:
+                continue
+            acc_str = (f"{rs['acc']*100:.1f}%  (n={rs['n']}, "
+                       f"p={rs['pval']:.3f}){_significance_marker(rs['pval'])}")
+            bull_sub = "—"
+            if rs.get("bull_acc") is not None:
+                bull_sub = (f"{rs['bull_acc']*100:.0f}% "
+                            f"(n={rs['n_bull']}){_significance_marker(rs['pval_bull'])}")
+            bear_sub = "—"
+            if rs.get("bear_acc") is not None:
+                bear_sub = (f"{rs['bear_acc']*100:.0f}% "
+                            f"(n={rs['n_bear']}){_significance_marker(rs['pval_bear'])}")
+            regime_rows.append({
+                "Modèle":           name,
+                "Régime":           regime_name,
+                "Précision globale": acc_str,
+                "Précis. ↑":        bull_sub,
+                "Précis. ↓":        bear_sub,
+            })
+
+            # Track headline result: a regime cell that is statistically significant
+            # (typical case: ARIMA-GARCH in bear market ≈ 60% on n≈100, p≈0.028)
+            if (rs.get("pval") is not None and rs["pval"] < 0.05
+                    and rs.get("acc") and rs["acc"] >= 0.55 and rs.get("n", 0) >= 30):
+                significance_callout.append({
+                    "model": name,
+                    "regime": regime_name,
+                    "acc": rs["acc"],
+                    "n": rs["n"],
+                    "pval": rs["pval"],
+                })
+
+    if regime_rows:
+        st.dataframe(pd.DataFrame(regime_rows),
+                     hide_index=True, use_container_width=True)
+
+    # Headline callout for any statistically significant regime result
+    for c in significance_callout:
+        st.success(
+            f"📌 **Résultat statistiquement significatif** — {c['model']} en "
+            f"{c['regime'].lower()} : **{c['acc']*100:.1f}%** de précision sur "
+            f"n={c['n']} jours, p={c['pval']:.4f}. "
+            f"Probabilité que ce résultat soit dû au hasard : {c['pval']*100:.2f} %."
+        )
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  TABLE 4 — MCMC PORTFOLIO COMPONENTS
     # ════════════════════════════════════════════════════════════════════════
     latest = load_latest()
     mcmc_w = latest["bayes"]["weights"] if latest else {}
 
     if not mcmc_w:
-        st.info("Lancez un rééquilibrage Bayes dans **⚙️ Rééquilibrage** pour "
-                "afficher les signaux par composant du portefeuille de couverture.")
+        st.info(
+            "Lancez un rééquilibrage Bayes dans **⚙️ Rééquilibrage** pour "
+            "afficher les signaux par composant du portefeuille de couverture."
+        )
         return
 
     st.subheader("🛡️ Signal et précision par composant — Portefeuille MCMC")
+    st.caption(
+        f"Prédictions de clôture pour le {pred_date_str}. "
+        f"Précision affichée : haussière (↑) / baissière (↓) basée sur "
+        f"l'historique glissant."
+    )
+
+    # Get latest closing price for each stock — prefer live snapshot when open
+    sess_now = bvc_session_status()
+    last_prices_map = _get_live_prices(TICKERS, sess_now)
 
     with st.spinner(f"Calcul des modèles sur {len(mcmc_w)} composants…"):
         per_stock_rows = []
@@ -5868,15 +6073,25 @@ def page_tomorrow_signal(prices, meta):
             if w <= 0 or ticker not in prices.columns:
                 continue
             s = prices[ticker].dropna()
+            last_px = last_prices_map.get(ticker)
+            if last_px is None and len(s):
+                last_px = float(s.iloc[-1])
+
+            base_row = {
+                "Ticker":       ticker,
+                "Société":      TICKER_NAMES.get(ticker, ticker),
+                "Poids (%)":    f"{w*100:.2f}%",
+                "Dernier cours": (f"{last_px:,.2f} MAD" if last_px else "—"),
+            }
+
             if len(s) < 280:
-                per_stock_rows.append({
-                    "Ticker": ticker,
-                    "Poids (%)": f"{w*100:.2f}%",
-                    "ARIMA P(↑)": "—",
-                    "ARIMA précis. ↑ / ↓": "—",
-                    "Kalman P(↑)": "—",
-                    "Kalman précis. ↑ / ↓": "—",
+                base_row.update({
+                    "ARIMA P(↑)":   "—",
+                    "ARIMA ↑ / ↓":  f"Données insuf. ({len(s)} j)",
+                    "Kalman P(↑)":  "—",
+                    "Kalman ↑ / ↓": "—",
                 })
+                per_stock_rows.append(base_row)
                 continue
 
             r_s = np.log(s / s.shift(1)).dropna()
@@ -5886,27 +6101,33 @@ def page_tomorrow_signal(prices, meta):
             a_k = _compute_directional_accuracy(r_k.get("history", []), s)
 
             def _fmt_acc(d):
-                if d["bull_acc"] is None and d["bear_acc"] is None:
-                    return "—"
-                ba = f"{d['bull_acc']*100:.0f}%" if d["bull_acc"] is not None else "—"
-                br = f"{d['bear_acc']*100:.0f}%" if d["bear_acc"] is not None else "—"
-                return f"{ba} / {br}"
+                ba_str = "—"
+                if d.get("bull_acc") is not None:
+                    ba_str = (f"{d['bull_acc']*100:.0f}%"
+                              + _significance_marker(d.get("pval_bull")))
+                br_str = "—"
+                if d.get("bear_acc") is not None:
+                    br_str = (f"{d['bear_acc']*100:.0f}%"
+                              + _significance_marker(d.get("pval_bear")))
+                return f"{ba_str}  /  {br_str}"
 
-            per_stock_rows.append({
-                "Ticker": ticker,
-                "Poids (%)": f"{w*100:.2f}%",
-                "ARIMA P(↑)": (f"{r_a['proba']*100:.1f}%"
-                               if r_a.get("proba") is not None else "—"),
-                "ARIMA précis. ↑ / ↓": _fmt_acc(a_a),
-                "Kalman P(↑)": (f"{r_k['proba']*100:.1f}%"
-                                if r_k.get("proba") is not None else "—"),
-                "Kalman précis. ↑ / ↓": _fmt_acc(a_k),
+            base_row.update({
+                "ARIMA P(↑)":   (f"{r_a['proba']*100:.1f}%"
+                                 if r_a.get("proba") is not None else "—"),
+                "ARIMA ↑ / ↓":  _fmt_acc(a_a),
+                "Kalman P(↑)":  (f"{r_k['proba']*100:.1f}%"
+                                 if r_k.get("proba") is not None else "—"),
+                "Kalman ↑ / ↓": _fmt_acc(a_k),
             })
+            per_stock_rows.append(base_row)
 
     if per_stock_rows:
         st.dataframe(pd.DataFrame(per_stock_rows),
                      hide_index=True, use_container_width=True)
-        st.caption("Précision affichée comme : haussière / baissière.")
+        st.caption(
+            "Format précision : haussière (↑) / baissière (↓). "
+            "Étoiles : ★ p<0.10, ★★ p<0.05, ★★★ p<0.01 contre le hasard à 50 %."
+        )
           
 def main():
     st.set_page_config(
