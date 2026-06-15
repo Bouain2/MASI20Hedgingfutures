@@ -42,6 +42,16 @@
         "masi20_ret": 0.0,
         "fees": 3944.17,
         "event": "creation"
+      },
+      {
+        "date": "2026-06-15T11:09:46",
+        "nav": 1207725.84,
+        "pnl_mad": 12523.84,
+        "pnl_pct": 1.0478,
+        "masi20_val": 1339.19,
+        "masi20_ret": -0.4468,
+        "fees": 0.0,
+        "event": "snapshot"
       }
     ],
     "total_fees_all_time": 3944.17,
