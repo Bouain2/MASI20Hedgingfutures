@@ -1569,7 +1569,7 @@ DIVIDEND_SCHEDULE = {
     "CFG": (4.00, date(2026, 6, 22)), "CMA": (65.00, date(2026, 7, 15)),
     "CMG": (6.50, date(2026, 9, 16)), "CSR": (10.00, date(2026, 7, 21)),
     "ADH": (0.00, date(2026, 9, 19)), "IAM": (4.00, date(2026, 9, 15)),
-    "JET": (20.00, date(2026, 7, 22)), "LBV": (120, date(2026, 7, 10)),
+    "JET": (20.00, date(2026, 7, 22)), "LBV": (120, date(2026, 7, 15)),
     "LHM": (96.00, date(2026, 6, 24)), "MSA": (11.00, date(2026, 7, 17)),
     "RDS": (0.00, date(2026, 9, 19)), "SID": (52.00, date(2026, 7, 21)),
     "TGC": (15.00, date(2026, 8, 4)), "TQM": (38.00, date(2026, 9, 16)),
@@ -2362,53 +2362,69 @@ def page_rebalance(prices, volumes):
     # ══════════════════════════════════════════════════════════════════════
     #  NEW FEATURE 1 — Composition manuelle de l'indice MASI20
     # ══════════════════════════════════════════════════════════════════════
-    st.subheader("🏛️ Composition de l'indice MASI20 (poids des 20 valeurs)")
+    st.subheader("🏛️ Composition de l'indice MASI20 (poids des valeurs)")
     st.caption(
-        "Saisissez manuellement le poids de chaque valeur dans l'indice MASI20. "
-        "Ces poids sont utilisés comme référence de l'indice (Pricer, comparaison) "
-        "et sont normalisés automatiquement à 100 %."
+        "Saisissez **à la main** la composition de l'indice : vous pouvez modifier les "
+        "tickers, les noms et les poids, **ajouter ou supprimer des lignes** (bouton + / "
+        "icône corbeille). Les poids sont normalisés automatiquement à 100 %. "
+        "Rien n'est figé dans le code."
     )
 
     # Seed editor from session or from the default MASI20_WEIGHTS
-    if "masi20_index_weights" in st.session_state:
-        seed_weights = st.session_state["masi20_index_weights"]
+    if "masi20_index_df" in st.session_state:
+        seed_df = pd.DataFrame(st.session_state["masi20_index_df"])
     else:
-        seed_weights = MASI20_WEIGHTS
-
-    seed_df = pd.DataFrame([
-        {"Ticker": t, "Société": TICKER_NAMES.get(t, t),
-         "Poids (%)": round(seed_weights.get(t, 0.0) * 100, 4)}
-        for t in TICKERS
-    ])
+        if "masi20_index_weights" in st.session_state:
+            seed_weights = st.session_state["masi20_index_weights"]
+        else:
+            seed_weights = MASI20_WEIGHTS
+        seed_df = pd.DataFrame([
+            {"Ticker": t, "Société": TICKER_NAMES.get(t, t),
+             "Poids (%)": round(seed_weights.get(t, 0.0) * 100, 4)}
+            for t in TICKERS
+        ])
 
     with st.expander("✏️ Éditer la composition de l'indice", expanded=False):
         edited_index = st.data_editor(
             seed_df,
             hide_index=True, use_container_width=True, key="masi20_comp_editor",
+            num_rows="dynamic",          # ← add / delete rows by hand
             column_config={
-                "Ticker":  st.column_config.TextColumn("Ticker", disabled=True),
-                "Société": st.column_config.TextColumn("Société", disabled=True),
+                "Ticker":  st.column_config.TextColumn("Ticker", required=True,
+                            help="Code BVC (ex: ATW). Doit exister dans data/ pour l'optimisation."),
+                "Société": st.column_config.TextColumn("Société"),
                 "Poids (%)": st.column_config.NumberColumn(
                     "Poids (%)", min_value=0.0, max_value=100.0, step=0.0001, format="%.4f"),
             },
         )
+        edited_index = edited_index.dropna(subset=["Ticker"])
+        edited_index = edited_index[edited_index["Ticker"].astype(str).str.strip() != ""]
         tot_pct = float(pd.to_numeric(edited_index["Poids (%)"], errors="coerce").fillna(0).sum())
-        cc1, cc2 = st.columns(2)
-        cc1.metric("Somme des poids saisis", f"{tot_pct:.4f}%")
-        cc2.metric("Écart vs 100%", f"{tot_pct - 100:+.4f}%",
+        cc1, cc2, cc3 = st.columns(3)
+        cc1.metric("Lignes", f"{len(edited_index)}")
+        cc2.metric("Somme des poids saisis", f"{tot_pct:.4f}%")
+        cc3.metric("Écart vs 100%", f"{tot_pct - 100:+.4f}%",
                    delta_color="off" if abs(tot_pct - 100) < 0.01 else "inverse")
         if st.button("💾 Enregistrer la composition de l'indice", key="save_index_comp"):
-            raw = {row["Ticker"]: float(row["Poids (%)"]) / 100.0
-                   for _, row in edited_index.iterrows()}
+            raw = {}
+            for _, row in edited_index.iterrows():
+                tk = str(row["Ticker"]).strip().upper()
+                if not tk:
+                    continue
+                try:
+                    raw[tk] = float(row["Poids (%)"] or 0) / 100.0
+                except (TypeError, ValueError):
+                    raw[tk] = 0.0
             s = sum(raw.values())
             if s <= 0:
                 st.error("La somme des poids doit être > 0.")
             else:
                 norm = {t: w / s for t, w in raw.items()}           # normalise to 100%
                 st.session_state["masi20_index_weights"] = norm
+                st.session_state["masi20_index_df"] = edited_index.to_dict("records")
                 MASI20_WEIGHTS.clear()                              # mutate global in place
                 MASI20_WEIGHTS.update(norm)                         # → Pricer uses new weights
-                st.success("✅ Composition enregistrée et normalisée à 100 %. "
+                st.success(f"✅ Composition enregistrée ({len(norm)} valeurs, normalisée à 100 %). "
                            "Elle est désormais utilisée par le Pricer et la comparaison d'indice.")
 
     # Current active index weights (normalised)
@@ -2687,26 +2703,87 @@ def page_hedge(prices, meta):
                             help="1.0 = couverture delta-neutre intégrale.")
 
     # ── Futures position input (Classeur1 format) ───────────────────────────
-    st.subheader("📥 Position futures — format Classeur1.xlsx")
-    st.caption("Quantité négative = position **SHORT**. Colonnes identiques au fichier broker.")
+    st.subheader("📥 Position futures — saisie libre (format Classeur1.xlsx)")
+    st.caption(
+        "Quantité négative = position **SHORT**. Vous pouvez **modifier les symboles**, "
+        "**ajouter ou supprimer des contrats** (bouton + / corbeille) — la liste n'est pas "
+        "figée, elle s'adapte à votre fichier broker. Vous pouvez aussi **importer** votre "
+        "Excel directement ci-dessous."
+    )
 
-    seed_rows = []
-    for sym in HEDGE_CONTRACTS:
-        s = _CLASSEUR1_SEED.get(sym, {})
-        seed_rows.append({
-            "Symbol":         sym,
-            "Av. Quantity":   s.get("Av. Quantity", 0),
-            "CMP":            s.get("CMP", 0.0),
-            "Last Price":     s.get("Last Price", 0.0),
-            "Realized PNL":   s.get("Realized PNL", 0.0),
-            "Unrealized PNL": s.get("Unrealized PNL", 0.0),
-        })
-    seed_pos = pd.DataFrame(seed_rows)
+    # Optional: import the broker Excel (any Classeur1-like sheet)
+    up = st.file_uploader("📂 Importer un fichier broker (.xlsx / .csv) — optionnel",
+                          type=["xlsx", "xls", "csv"], key="hedge_upload")
+    imported_df = None
+    if up is not None:
+        try:
+            if up.name.lower().endswith(".csv"):
+                raw_df = pd.read_csv(up)
+            else:
+                raw_df = pd.read_excel(up)
+            # Fuzzy-map columns to our schema
+            def _find_col(cols, *cands):
+                for c in cols:
+                    cl = str(c).strip().lower()
+                    for cand in cands:
+                        if cand in cl:
+                            return c
+                return None
+            cols = list(raw_df.columns)
+            c_sym = _find_col(cols, "symbol", "symbole", "contrat", "instrument")
+            c_qty = _find_col(cols, "quantity", "quantité", "qty", "av. quantity")
+            c_cmp = _find_col(cols, "cmp", "prix moyen", "average", "avg", "entry")
+            c_lst = _find_col(cols, "last", "dernier", "last price", "cours")
+            c_rea = _find_col(cols, "realized", "réalisé", "realised")
+            c_unr = _find_col(cols, "unrealized", "latent", "unrealised")
+            rows_imp = []
+            for _, rr in raw_df.iterrows():
+                sym = str(rr[c_sym]).strip() if c_sym else ""
+                if not sym or sym.lower() == "nan":
+                    continue
+                def _num(c):
+                    if not c: return 0.0
+                    try: return float(str(rr[c]).replace(" ", "").replace(",", "."))
+                    except (TypeError, ValueError): return 0.0
+                rows_imp.append({
+                    "Symbol": sym, "Av. Quantity": _num(c_qty), "CMP": _num(c_cmp),
+                    "Last Price": _num(c_lst), "Realized PNL": _num(c_rea),
+                    "Unrealized PNL": _num(c_unr)})
+            if rows_imp:
+                imported_df = pd.DataFrame(rows_imp)
+                st.session_state["hedge_pos_df"] = imported_df.to_dict("records")
+                st.success(f"✅ {len(rows_imp)} contrat(s) importé(s) depuis « {up.name} ». "
+                           "Vous pouvez encore les modifier à la main ci-dessous.")
+            else:
+                st.warning("Aucune ligne exploitable détectée dans le fichier.")
+        except Exception as e:
+            st.error(f"Lecture du fichier échouée : {e}")
+
+    # Seed editor: imported → previously edited → Classeur1 example
+    if imported_df is not None:
+        seed_pos = imported_df
+    elif "hedge_pos_df" in st.session_state:
+        seed_pos = pd.DataFrame(st.session_state["hedge_pos_df"])
+    else:
+        seed_rows = []
+        for sym in HEDGE_CONTRACTS:
+            s = _CLASSEUR1_SEED.get(sym, {})
+            seed_rows.append({
+                "Symbol":         sym,
+                "Av. Quantity":   s.get("Av. Quantity", 0),
+                "CMP":            s.get("CMP", 0.0),
+                "Last Price":     s.get("Last Price", 0.0),
+                "Realized PNL":   s.get("Realized PNL", 0.0),
+                "Unrealized PNL": s.get("Unrealized PNL", 0.0),
+            })
+        seed_pos = pd.DataFrame(seed_rows)
 
     pos_edit = st.data_editor(
         seed_pos, hide_index=True, use_container_width=True, key="hedge_pos_editor",
+        num_rows="dynamic",          # ← add / delete contracts by hand
         column_config={
-            "Symbol":       st.column_config.TextColumn("Symbol", disabled=True),
+            "Symbol":       st.column_config.TextColumn("Symbol", required=True,
+                            help="Code du contrat, ex: FMASI20SEP26 (modifiable / ajoutable)."),
             "Av. Quantity": st.column_config.NumberColumn("Av. Quantity (contrats)", step=1, format="%d"),
             "CMP":          st.column_config.NumberColumn("CMP (prix moyen)", min_value=0.0, step=0.01, format="%.2f"),
             "Last Price":   st.column_config.NumberColumn("Last Price", min_value=0.0, step=0.01, format="%.2f"),
@@ -2714,6 +2791,13 @@ def page_hedge(prices, meta):
             "Unrealized PNL": st.column_config.NumberColumn("Unrealized PNL (broker)", step=1.0, format="%.2f"),
         },
     )
+    # Persist hand-edits so they survive reruns
+    try:
+        _clean_pos = pos_edit.dropna(subset=["Symbol"])
+        _clean_pos = _clean_pos[_clean_pos["Symbol"].astype(str).str.strip() != ""]
+        st.session_state["hedge_pos_df"] = _clean_pos.to_dict("records")
+    except Exception:
+        pass
 
     # ── Per-maturity PnL computation ─────────────────────────────────────────
     st.divider()
@@ -2724,12 +2808,24 @@ def page_hedge(prices, meta):
     tot_realized = tot_unreal = tot_entry_notional = 0.0
     contracts_state = []   # for saving
 
+    def _safe_num(v):
+        try:
+            f = float(v)
+            return 0.0 if math.isnan(f) else f
+        except (TypeError, ValueError):
+            return 0.0
+
     for _, row in pos_edit.iterrows():
-        sym  = row["Symbol"]
-        qty  = float(row["Av. Quantity"] or 0)
-        cmp_ = float(row["CMP"] or 0)
-        last = float(row["Last Price"] or 0)
-        realized = float(row["Realized PNL"] or 0)
+        sym = row.get("Symbol")
+        if sym is None or (isinstance(sym, float) and math.isnan(sym)):
+            continue
+        sym = str(sym).strip()
+        if not sym:
+            continue
+        qty  = _safe_num(row.get("Av. Quantity"))
+        cmp_ = _safe_num(row.get("CMP"))
+        last = _safe_num(row.get("Last Price"))
+        realized = _safe_num(row.get("Realized PNL"))
         if qty == 0 and cmp_ == 0:
             continue
         entry_notional   = qty * cmp_ * lot
@@ -3189,12 +3285,28 @@ def _compute_transaction_cost(notional: float, round_trip: bool = False) -> dict
 
 
 def _snapshot_portfolio_nav(pf: dict, current_prices: dict) -> dict:
-    """Revalue a tracked portfolio at current prices."""
-    holdings = pf.get("holdings", {})
+    """Revalue a tracked portfolio at current prices.
+
+    Robust to two holdings formats:
+      • new   : {ticker: {"qty": int, "entry_price": float}}
+      • legacy: {ticker: weight_float}  (reconstruct qty from capital if present)
+    """
+    holdings = pf.get("holdings", {}) or {}
+    capital  = pf.get("capital", 0) or 0
     nav_now = nav_entry = 0.0; rows = []
     for t, h in holdings.items():
-        qty = h.get("qty", 0); entry = h.get("entry_price", 0)
-        cur = current_prices.get(t, entry)
+        if isinstance(h, dict):
+            qty   = h.get("qty", 0) or 0
+            entry = h.get("entry_price", 0) or 0
+        elif isinstance(h, (int, float)):
+            # legacy weight-only entry: rebuild an approximate quantity
+            w     = float(h)
+            cur0  = current_prices.get(t, 0) or 0
+            entry = cur0                      # no stored entry → 0 PnL baseline
+            qty   = int(math.ceil(capital * w / cur0)) if (capital and cur0) else 0
+        else:
+            continue
+        cur = current_prices.get(t, entry) or entry
         v_now = qty * cur; v_ent = qty * entry
         nav_now += v_now; nav_entry += v_ent
         rows.append({"Ticker": t, "Société": TICKER_NAMES.get(t, t), "Qté": qty,
@@ -3428,15 +3540,29 @@ def page_pricer(prices, meta):
     par_rates = st.session_state.get("bkam_par") or load_bkam_rates()
     try:
         zero_rates = bootstrap_zero_rates(par_rates)
+        if not isinstance(zero_rates, list):
+            zero_rates = []
     except Exception as e:
         st.error(f"Bootstrap échoué : {e}")
-        zero_rates = par_rates
+        zero_rates = []
 
     with cc2:
-        if par_rates:
-            curve_rows = [{"Maturité (ans)": k, "Taux zéro (%)": round(v*100, 4)}
-                          for k, v in sorted(zero_rates.items())]
-            st.dataframe(pd.DataFrame(curve_rows), hide_index=True, use_container_width=True)
+        # zero_rates is a LIST of dicts (label, maturity_years, zero_rate, ...)
+        if zero_rates and isinstance(zero_rates, list):
+            try:
+                curve_rows = [{
+                    "Échéance":       r.get("label", ""),
+                    "Maturité (ans)": round(r.get("maturity_years", 0), 4),
+                    "Taux par (%)":   r.get("par_rate_pct",
+                                            round(r.get("par_rate", r.get("rate", 0)) * 100, 4)),
+                    "Taux zéro (%)":  r.get("zero_rate_pct",
+                                            round(r.get("zero_rate", 0) * 100, 4)),
+                } for r in sorted(zero_rates, key=lambda x: x.get("maturity_years", 0))]
+                st.dataframe(pd.DataFrame(curve_rows), hide_index=True, use_container_width=True)
+            except Exception as e:
+                st.warning(f"Courbe non affichable : {e}")
+        elif par_rates:
+            st.info("Courbe par disponible mais bootstrap indisponible.")
 
     # ── Price the 4 contracts ────────────────────────────────────────────────
     st.divider()
