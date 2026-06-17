@@ -3606,13 +3606,11 @@ def page_pricer(prices, meta):
 $$F = \big(S - \mathrm{PV}_{\text{div}}\big)\, e^{rT}$$
 
 **Ajustement dividendes** (pondéré par la capitalisation flottante) :
-$$\mathrm{PV}_{\text{div}} = S\cdot
-  \frac{\sum_i N_i\, d_i\, e^{-r t_i}}{\sum_i N_i P_i}$$
+$$\mathrm{PV}_{\text{div}} = S\cdot \frac{\sum_i N_i\, d_i\, e^{-r t_i}}{\sum_i N_i P_i}$$
 où $N_i$ = float shares, $P_i$ = cours, $d_i$ = dividende, $t_i$ = temps au détachement.
 
 **Courbe zéro-coupon** — bootstrap à partir des taux par BKAM puis lissage **Nelson-Siegel** :
-$$r(T) = \beta_0 + \beta_1\frac{1-e^{-T/\tau}}{T/\tau}
-  + \beta_2\Big(\frac{1-e^{-T/\tau}}{T/\tau} - e^{-T/\tau}\Big)$$
+$$r(T) = \beta_0 + \beta_1\frac{1-e^{-T/\tau}}{T/\tau}+ \beta_2\Big(\frac{1-e^{-T/\tau}}{T/\tau} - e^{-T/\tau}\Big)$$
 """)
 
 
