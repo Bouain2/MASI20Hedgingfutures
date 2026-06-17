@@ -221,7 +221,7 @@ LIQ_PREFILTER   = 0.05
 N_ASSETS        = 10
 N_MCMC          = 600
 MCMC_BURNIN     = 150
-VOL_MAX_DEFAULT = 0.25
+VOL_MAX_DEFAULT = 0.20
 JUMP_WORST_FRAC = 0.20
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1564,12 +1564,12 @@ BKAM_LOG = LOG_DIR / "bkam_rates.json"
 
 DIVIDEND_SCHEDULE = {
     "AKT": (14.00, date(2026, 7, 24)), "ADI": (4.00, date(2026, 7, 10)),
-    "ATW": (22.00, date(2027, 5, 27)), "BOA": (5.00, date(2026, 7, 10)),
-    "BCP": (10.50, date(2026, 7, 15)), "CDM": (48.00, date(2027, 6, 15)),
+    "ATW": (22.00, date(2026, 5, 27)), "BOA": (5.00, date(2026, 7, 10)),
+    "BCP": (10.50, date(2026, 7, 15)), "CDM": (48.00, date(2026, 6, 15)),
     "CFG": (4.00, date(2026, 6, 22)), "CMA": (65.00, date(2026, 7, 15)),
     "CMG": (6.50, date(2026, 9, 16)), "CSR": (10.00, date(2026, 7, 21)),
     "ADH": (0.00, date(2026, 9, 19)), "IAM": (4.00, date(2026, 9, 15)),
-    "JET": (20.00, date(2026, 7, 22)), "LBV": (120, date(2026, 7, 15)),
+    "JET": (20.00, date(2026, 7, 22)), "LBV": (121.63, date(2026, 7, 21)),
     "LHM": (96.00, date(2026, 6, 24)), "MSA": (11.00, date(2026, 7, 17)),
     "RDS": (0.00, date(2026, 9, 19)), "SID": (52.00, date(2026, 7, 21)),
     "TGC": (15.00, date(2026, 8, 4)), "TQM": (38.00, date(2026, 9, 16)),
@@ -1892,8 +1892,12 @@ def page_dashboard(prices, volumes, meta):
     masi_live = _get_live_masi20(sess, prices)
 
     if sess["is_live"]:
-        st.markdown('<meta http-equiv="refresh" content="300">', unsafe_allow_html=True)
-        st.success(f"🟢 {sess['message']}  |  Actualisation auto toutes les 5 min")
+        col_live, col_btn = st.columns([4, 1])
+        col_live.success(f"🟢 {sess['message']}")
+        if col_btn.button("🔄 Actualiser", use_container_width=True,
+                          help="Recharge les dernières données sans quitter la page."):
+            st.cache_data.clear()
+            st.rerun()
     else:
         st.warning(f"🔴 {sess['message']}")
 
@@ -3602,11 +3606,13 @@ def page_pricer(prices, meta):
 $$F = \big(S - \mathrm{PV}_{\text{div}}\big)\, e^{rT}$$
 
 **Ajustement dividendes** (pondéré par la capitalisation flottante) :
-$$\mathrm{PV}_{\text{div}} = S\cdot \frac{\sum_i N_i\, d_i\, e^{-r t_i}}{\sum_i N_i P_i}$$
-où $N_i$ = float shares percentage, $P_i$ = cours, $d_i$ = dividende, $t_i$ = temps au détachement.
+$$\mathrm{PV}_{\text{div}} = S\cdot
+  \frac{\sum_i N_i\, d_i\, e^{-r t_i}}{\sum_i N_i P_i}$$
+où $N_i$ = float shares, $P_i$ = cours, $d_i$ = dividende, $t_i$ = temps au détachement.
 
 **Courbe zéro-coupon** — bootstrap à partir des taux par BKAM puis lissage **Nelson-Siegel** :
-$$r(T) = \beta_0 + \beta_1\frac{1-e^{-T/\tau}}{T/\tau}+ \beta_2\Big(\frac{1-e^{-T/\tau}}{T/\tau} - e^{-T/\tau}\Big)$$
+$$r(T) = \beta_0 + \beta_1\frac{1-e^{-T/\tau}}{T/\tau}
+  + \beta_2\Big(\frac{1-e^{-T/\tau}}{T/\tau} - e^{-T/\tau}\Big)$$
 """)
 
 
@@ -4039,8 +4045,8 @@ def main():
     with st.sidebar:
         st.markdown(f"<h2 style='color:{GOLD};margin-bottom:0'>🛡️ MASI20 Hedge</h2>",
                     unsafe_allow_html=True)
-        st.caption("Plateforme de pricing et hedging futures ")
-        st.caption("👤 Omar Bouaouina ")
+        st.caption("Plateforme de couverture futures · BVC Casablanca")
+        st.caption("👤 Omar Bouaouina — Intern, Market Making Desk")
         st.divider()
 
         page = st.radio("Navigation", [
