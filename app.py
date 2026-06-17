@@ -35,15 +35,15 @@ warnings.filterwarnings("ignore")
 BVC_TZ = ZoneInfo("Africa/Casablanca")
 
 MOROCCO_HOLIDAYS: set = {
-    date(2025, 1, 1), date(2025, 5, 1), date(2025, 7, 30),
-    date(2025, 8, 14), date(2025, 8, 20), date(2025, 11, 6), date(2025, 11, 18),
-    date(2025, 3, 30), date(2025, 3, 31),
-    date(2025, 6, 6),  date(2025, 6, 7),
-    date(2026, 1, 1),  date(2026, 5, 1),   date(2026, 7, 30),
-    date(2026, 8, 14), date(2026, 8, 20),  date(2026, 11, 6), date(2026, 11, 18),
-    date(2026, 3, 20), date(2026, 3, 21),
-    date(2026, 5, 26), date(2026, 5, 27),
-    date(2026, 5, 1),  date(2026, 5, 3),
+    date(2027, 5, 1), date(2026, 7, 30),
+    date(2026, 8, 14), date(2026, 8, 20), date(2026, 11, 6), date(2026, 11, 18),
+    date(2027, 3, 30), date(2027, 3, 31),
+    date(2027, 6, 6),  date(2027, 6, 7),
+    date(2027, 1, 1),  date(2027, 5, 1),
+    date(2026, 8, 14), date(2026, 8, 20),  date(2026, 11, 6),
+    date(2027, 3, 20), date(2027, 3, 21),
+    date(2027, 5, 26), date(2027, 5, 27),
+    date(2026, 6, 17),  date(2027, 5, 3),
 }
 
 LIVE_DATA_DIR = None
@@ -1569,7 +1569,7 @@ DIVIDEND_SCHEDULE = {
     "CFG": (4.00, date(2026, 6, 22)), "CMA": (65.00, date(2026, 7, 15)),
     "CMG": (6.50, date(2026, 9, 16)), "CSR": (10.00, date(2026, 7, 21)),
     "ADH": (0.00, date(2026, 9, 19)), "IAM": (4.00, date(2026, 9, 15)),
-    "JET": (20.00, date(2026, 7, 22)), "LBV": (121.63, date(2026, 7, 21)),
+    "JET": (20.00, date(2026, 7, 22)), "LBV": (120, date(2026, 7, 15)),
     "LHM": (96.00, date(2026, 6, 24)), "MSA": (11.00, date(2026, 7, 17)),
     "RDS": (0.00, date(2026, 9, 19)), "SID": (52.00, date(2026, 7, 21)),
     "TGC": (15.00, date(2026, 8, 4)), "TQM": (38.00, date(2026, 9, 16)),
@@ -4045,8 +4045,8 @@ def main():
     with st.sidebar:
         st.markdown(f"<h2 style='color:{GOLD};margin-bottom:0'>🛡️ MASI20 Hedge</h2>",
                     unsafe_allow_html=True)
-        st.caption("Plateforme de couverture futures · BVC Casablanca")
-        st.caption("👤 Omar Bouaouina — Intern, Market Making Desk")
+        st.caption("Plateforme de pricing et couverture futures")
+        st.caption("👤 Omar Bouaouina")
         st.divider()
 
         page = st.radio("Navigation", [
