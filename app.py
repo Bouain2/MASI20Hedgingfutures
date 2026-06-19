@@ -35,15 +35,22 @@ warnings.filterwarnings("ignore")
 BVC_TZ = ZoneInfo("Africa/Casablanca")
 
 MOROCCO_HOLIDAYS: set = {
-    date(2027, 5, 1), date(2026, 7, 30),
-    date(2026, 8, 14), date(2026, 8, 20), date(2026, 11, 6), date(2026, 11, 18),
-    date(2027, 3, 30), date(2027, 3, 31),
-    date(2027, 6, 6),  date(2027, 6, 7),
-    date(2027, 1, 1),  date(2027, 5, 1),
-    date(2026, 8, 14), date(2026, 8, 20),  date(2026, 11, 6),
-    date(2027, 3, 20), date(2027, 3, 21),
-    date(2027, 5, 26), date(2027, 5, 27),
-    date(2026, 6, 17),  date(2027, 5, 3),
+    date(2025, 1, 1), date(2025, 5, 1), date(2025, 7, 30),
+    date(2025, 8, 14), date(2025, 8, 20), date(2025, 11, 6), date(2025, 11, 18),
+    date(2025, 3, 30), date(2025, 3, 31),
+    date(2025, 6, 6),  date(2025, 6, 7),
+    date(2026, 1, 1),  date(2026, 5, 1),   date(2026, 7, 30),
+    date(2026, 8, 14), date(2026, 8, 20),  date(2026, 11, 6), date(2026, 11, 18),
+    date(2026, 3, 20), date(2026, 3, 21),
+    date(2026, 5, 26), date(2026, 5, 27),
+    date(2026, 5, 1),  date(2026, 5, 3),
+    # 2027 — fixed civil holidays + approximate Islamic dates (moon-sighting may shift)
+    date(2027, 1, 1),  date(2027, 1, 11),  date(2027, 5, 1),
+    date(2027, 7, 30), date(2027, 8, 14),  date(2027, 8, 20), date(2027, 8, 21),
+    date(2027, 11, 6), date(2027, 11, 18),
+    date(2027, 3, 10), date(2027, 3, 11),   # Eid al-Fitr 2027 (approx.)
+    date(2027, 5, 17), date(2027, 5, 18),   # Eid al-Adha 2027 (approx.)
+    date(2027, 6, 7),                        # Awal Muharram 2027 (approx.)
 }
 
 LIVE_DATA_DIR = None
@@ -78,6 +85,19 @@ def is_valid_trading_day(d: date) -> bool:
 
 def last_trading_day(from_date=None) -> date:
     d = from_date or date.today()
+    while not is_valid_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def third_friday_expiry(year: int, month: int) -> date:
+    """BVC futures last-trading-day convention: the third Friday of the month.
+    If that day is a weekend or a Moroccan public holiday, roll back to the
+    previous valid trading day."""
+    d = date(year, month, 1)
+    while d.weekday() != 4:          # 4 = Friday
+        d += timedelta(days=1)
+    d += timedelta(days=14)          # first Friday + 2 weeks = third Friday
     while not is_valid_trading_day(d):
         d -= timedelta(days=1)
     return d
@@ -1383,7 +1403,8 @@ def _get_live_masi20(sess, prices_df):
 
 
 def _get_market_futures_prices():
-    LABEL_MAP = {"JUI26":"JUI26","JUN26":"JUI26","SEP26":"SEP26","DEC26":"DEC26","MAR27":"MAR27"}
+    LABEL_MAP = {"SEP26":"SEP26","DEC26":"DEC26","MAR27":"MAR27",
+                 "JUI27":"JUI27","JUN27":"JUI27","JUI 27":"JUI27","JUN 27":"JUI27"}
     result = {}
     for fname in ["futures_selenium.json", "futures_manual.json"]:
         lf = LOG_DIR / fname
@@ -1425,10 +1446,10 @@ def _get_market_futures_prices():
 
 
 FUTURES_CONTRACTS = [
-    ("MASI20 FUTURE JUI26",  ["JUI26","JUN26","JUI 26","JUN 26"]),
     ("MASI20 FUTURE SEP26",  ["SEP26","SEP 26"]),
     ("MASI20 FUTURE DEC26",  ["DEC26","DEC 26"]),
     ("MASI20 FUTURE MAR27",  ["MAR27","MAR 27"]),
+    ("MASI20 FUTURE JUI27",  ["JUI27","JUN27","JUI 27","JUN 27"]),
 ]
 FUTURES_COLS = ["Instr.","Cours Réf.","Ouverture","Dernier","Volume","Var. %","+Haut",
                 "+Bas","Bid","Qté Bid","Ask","Qté Ask","Nb Trans.","Pos. Ouv."]
@@ -1557,22 +1578,31 @@ def _build_futures_tables(data):
 #  ══ MASI20 FUTURES PRICER CONSTANTS  ═══════════════════════════════════════
 # ─────────────────────────────────────────────────────────────────────────────
 FUTURES_EXPIRIES = {
-    "JUI26": date(2026, 6, 18), "SEP26": date(2026, 9, 18),
-    "DEC26": date(2026, 12, 18), "MAR27": date(2027, 3, 19),
+    "SEP26": third_friday_expiry(2026, 9),  "DEC26": third_friday_expiry(2026, 12),
+    "MAR27": third_friday_expiry(2027, 3),  "JUI27": third_friday_expiry(2027, 6),
 }
 BKAM_LOG = LOG_DIR / "bkam_rates.json"
 
 DIVIDEND_SCHEDULE = {
-    "AKT": (14.00, date(2026, 7, 24)), "ADI": (4.00, date(2026, 7, 10)),
-    "ATW": (22.00, date(2026, 5, 27)), "BOA": (5.00, date(2026, 7, 10)),
-    "BCP": (10.50, date(2026, 7, 15)), "CDM": (48.00, date(2026, 6, 15)),
-    "CFG": (4.00, date(2026, 6, 22)), "CMA": (65.00, date(2026, 7, 15)),
-    "CMG": (6.50, date(2026, 9, 16)), "CSR": (10.00, date(2026, 7, 21)),
-    "ADH": (0.00, date(2026, 9, 19)), "IAM": (4.00, date(2026, 9, 15)),
-    "JET": (20.00, date(2026, 7, 22)), "LBV": (120, date(2026, 7, 15)),
-    "LHM": (96.00, date(2026, 6, 24)), "MSA": (11.00, date(2026, 7, 17)),
-    "RDS": (0.00, date(2026, 9, 19)), "SID": (52.00, date(2026, 7, 21)),
-    "TGC": (15.00, date(2026, 8, 4)), "TQM": (38.00, date(2026, 9, 16)),
+    # Dividends per MASI20 constituent: (amount MAD/share, PAYMENT date).
+    # Cash reaches the basket holder on the payment date, so the PV is discounted
+    # from that date (ordinary + exceptional summed when they share a payment date).
+    "ATW": (22.00,  date(2026, 7, 17)),   # Attijariwafa Bank
+    "IAM": (4.00,   date(2026, 9, 15)),   # Itissalat Al-Maghrib (Maroc Telecom)
+    "LHM": (96.00,  date(2026, 6, 24)),   # Holcim Maroc
+    "CMA": (65.00,  date(2026, 7, 15)),   # Ciments du Maroc
+    "LBV": (120.00, date(2026, 7, 10)),   # Label Vie
+    "JET": (20.00,  date(2026, 7, 22)),   # Jet Contractors
+    "CDM": (48.00,  date(2026, 6, 15)),   # Crédit du Maroc
+    "CFG": (4.00,   date(2026, 6, 22)),   # CFG Bank
+    # --- constituents absent from the provided calendar: no announced dividend
+    #     in the current window → set to 0.00 (update here if a dividend is declared) ---
+    "AKT": (0.00, date(2026, 1, 1)), "ADI": (0.00, date(2026, 1, 1)),
+    "BOA": (0.00, date(2026, 1, 1)), "BCP": (0.00, date(2026, 1, 1)),
+    "CMG": (0.00, date(2026, 1, 1)), "CSR": (0.00, date(2026, 1, 1)),
+    "ADH": (0.00, date(2026, 1, 1)), "MSA": (0.00, date(2026, 1, 1)),
+    "RDS": (0.00, date(2026, 1, 1)), "SID": (0.00, date(2026, 1, 1)),
+    "TGC": (0.00, date(2026, 1, 1)), "TQM": (0.00, date(2026, 1, 1)),
 }
 
 MASI20_WEIGHTS = {
@@ -1847,25 +1877,25 @@ def price_futures_discrete(S, T_years, expiry, r, prices_today, t0=None, zero_ra
         Ni = MASI20_FLOAT_SHARES.get(ticker, 0.0); Pi = prices_today.get(ticker, 0.0)
         if Ni > 0 and Pi > 0: sum_Ni_Pi += Ni * Pi
     sum_Ni_div_disc = 0.0
-    for ticker, (div_mad, detach) in DIVIDEND_SCHEDULE.items():
+    for ticker, (div_mad, pay_date) in DIVIDEND_SCHEDULE.items():
         Ni = MASI20_FLOAT_SHARES.get(ticker, 0.0)
         if Ni <= 0 or div_mad <= 0: continue
-        if detach <= t0 or detach > expiry:
-            status = "exclu (passé)" if detach <= t0 else "exclu (après expiry)"
+        if pay_date <= t0 or pay_date > expiry:
+            status = "exclu (passé)" if pay_date <= t0 else "exclu (après expiry)"
             div_rows.append({"Ticker": ticker, "Div (MAD)": div_mad,
-                             "Détachement": detach.strftime("%d/%m/%Y"), "t_i (ans)": "—",
+                             "Date paiement": pay_date.strftime("%d/%m/%Y"), "t_i (ans)": "—",
                              "di×exp(−r×ti)": "—", "Nᵢ×di_disc": "—", "Statut": status})
             continue
         Pi = prices_today.get(ticker, 0.0)
         if Pi <= 0: continue
-        t_i = (detach - t0).days / 365.0
+        t_i = (pay_date - t0).days / 365.0
         di_disc = div_mad * math.exp(-r_cont * t_i)
         contrib = Ni * di_disc; sum_Ni_div_disc += contrib
         div_rows.append({"Ticker": ticker, "Div (MAD)": div_mad, "Cours (MAD)": round(Pi, 2),
                          "Nᵢ (float sh.)": Ni, "t_i (ans)": round(t_i, 4),
                          "r_cont (%)": round(r_cont * 100, 4),
                          "di×exp(−r×ti)": round(di_disc, 6), "Nᵢ×di_disc": round(contrib, 2),
-                         "Détachement": detach.strftime("%d/%m/%Y"), "Statut": "inclus"})
+                         "Date paiement": pay_date.strftime("%d/%m/%Y"), "Statut": "inclus"})
     div_adjustment = S * (sum_Ni_div_disc / sum_Ni_Pi) if sum_Ni_Pi > 0 else 0.0
     S_net = S - div_adjustment; carry = math.exp(r_cont * T_years); F_discrete = S_net * carry
     return {"F_discrete": round(F_discrete, 4), "S": S, "T_years": round(T_years, 6),
@@ -2581,18 +2611,18 @@ HEDGE_BOOKS_FILE = RESULTS_DIR / "hedge_books.json"
 _GH_HEDGE_PATH   = "data/hedge_books.json"
 
 # Four active MASI20 futures contracts (Classeur1 maturity labels)
-HEDGE_CONTRACTS = ["FMASI20JUI26", "FMASI20SEP26", "FMASI20DEC26", "FMASI20MAR27"]
+HEDGE_CONTRACTS = ["FMASI20SEP26", "FMASI20DEC26", "FMASI20MAR27", "FMASI20JUI27"]
 
-# Example seed taken from Classeur1.xlsx (JUI26 left at zero — not in the file)
+# Example seed (Classeur1.xlsx values on SEP/DEC/MAR; new JUI27 front-rolled at zero)
 _CLASSEUR1_SEED = {
-    "FMASI20JUI26": {"Av. Quantity": 0,   "CMP": 0.0,     "Last Price": 0.0,
-                     "Realized PNL": 0.0,    "Unrealized PNL": 0.0},
     "FMASI20SEP26": {"Av. Quantity": -20, "CMP": 1400.20, "Last Price": 1384.08,
                      "Realized PNL": 28872.0, "Unrealized PNL": 3224.0},
     "FMASI20DEC26": {"Av. Quantity": -30, "CMP": 1400.20, "Last Price": 1384.08,
                      "Realized PNL": 15490.0, "Unrealized PNL": 4836.0},
     "FMASI20MAR27": {"Av. Quantity": -27, "CMP": 1401.20, "Last Price": 1384.08,
                      "Realized PNL": 15255.0, "Unrealized PNL": 4622.4},
+    "FMASI20JUI27": {"Av. Quantity": 0,   "CMP": 0.0,     "Last Price": 0.0,
+                     "Realized PNL": 0.0,    "Unrealized PNL": 0.0},
 }
 
 
@@ -3606,11 +3636,13 @@ def page_pricer(prices, meta):
 $$F = \big(S - \mathrm{PV}_{\text{div}}\big)\, e^{rT}$$
 
 **Ajustement dividendes** (pondéré par la capitalisation flottante) :
-$$\mathrm{PV}_{\text{div}} = S\cdot \frac{\sum_i N_i\, d_i\, e^{-r t_i}}{\sum_i N_i P_i}$$
-où $N_i$ = float shares, $P_i$ = cours, $d_i$ = dividende, $t_i$ = temps au détachement.
+$$\mathrm{PV}_{\text{div}} = S\cdot
+  \frac{\sum_i N_i\, d_i\, e^{-r t_i}}{\sum_i N_i P_i}$$
+où $N_i$ = float shares, $P_i$ = cours, $d_i$ = dividende, $t_i$ = temps jusqu'au paiement.
 
 **Courbe zéro-coupon** — bootstrap à partir des taux par BKAM puis lissage **Nelson-Siegel** :
-$$r(T) = \beta_0 + \beta_1\frac{1-e^{-T/\tau}}{T/\tau}+ \beta_2\Big(\frac{1-e^{-T/\tau}}{T/\tau} - e^{-T/\tau}\Big)$$
+$$r(T) = \beta_0 + \beta_1\frac{1-e^{-T/\tau}}{T/\tau}
+  + \beta_2\Big(\frac{1-e^{-T/\tau}}{T/\tau} - e^{-T/\tau}\Big)$$
 """)
 
 
@@ -3949,8 +3981,8 @@ financement $e^{rT}$ mais rapporte les dividendes. Un portefeuille *long spot ne
 des dividendes actualisés* / *short futures* est sans risque ; par absence
 d'arbitrage sa valeur croît au taux sans risque, d'où $F = (S-\mathrm{PV}_{\text{div}})e^{rT}$.
 Les dividendes sont pondérés par la **capitalisation flottante** $N_iP_i$ pour
-refléter leur poids réel dans l'indice, et actualisés à leur date de détachement $t_i$.
-Seuls les détachements compris entre la valorisation et l'expiration sont inclus.
+refléter leur poids réel dans l'indice, et actualisés à leur date de paiement $t_i$.
+Seuls les paiements compris entre la valorisation et l'expiration sont inclus.
 """)
 
     # ── 8. Couverture (hedge) ────────────────────────────────────────────────
@@ -4043,8 +4075,8 @@ def main():
     with st.sidebar:
         st.markdown(f"<h2 style='color:{GOLD};margin-bottom:0'>🛡️ MASI20 Hedge</h2>",
                     unsafe_allow_html=True)
-        st.caption("Plateforme de pricing et couverture futures")
-        st.caption("👤 Omar Bouaouina")
+        st.caption("Plateforme de couverture futures · BVC Casablanca")
+        st.caption("👤 Omar Bouaouina — Intern, Market Making Desk")
         st.divider()
 
         page = st.radio("Navigation", [
