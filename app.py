@@ -10,6 +10,10 @@
                        quantités par action (arrondi à l'entier supérieur),
                        suivi PnL réalisé/non-réalisé par maturité + métriques
     4) Nouvelle page Guidelines : procédure complète + toutes les formules prouvées
+  v3.1 changes (scraper robustness + SEP26 → SEP27 rollover):
+    - Table-label based scraper (row → key/value mapping, multi-URL fallback)
+    - MASI20 index scraper tolerant to site structure changes
+    - SEP26 contract rolled to SEP27, expiry 17/09/2027
 =============================================================================
 """
 
@@ -333,7 +337,7 @@ def load_all_data(data_dir_str: str = str(DATA_DIR)):
     return prices, volumes, meta
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  ══ 2.  SCRAPER  —  requests + BeautifulSoup  ══════════════════════════════
+#  ══ 2.  SCRAPER  —  robust table-label parsing  ════════════════════════════
 # ─────────────────────────────────────────────────────────────────────────────
 
 BVC_BASE_FR = "https://www.casablanca-bourse.com/fr/live-market/instruments/{ticker}?pwa=1"
@@ -356,7 +360,61 @@ def _clean_num(raw):
         return None
 
 
+def _is_year(v):
+    """Reject 4-digit values that are calendar years rather than index levels."""
+    try:
+        return 1990 <= float(v) <= 2100 and float(v) == int(float(v))
+    except Exception:
+        return False
+
+
+# ── NEW: robust table-label parsers (row → key/value mapping) ───────────────
+def _find_in_rows(rows: dict, candidates: list):
+    for cand in candidates:
+        for k, v in rows.items():
+            if cand.lower() in str(k).lower():
+                return v
+    return None
+
+
+def _parse_table_rows(html: str) -> dict:
+    """Flatten every <tr> of the page into {first-cell: last-cell}."""
+    soup = BeautifulSoup(html, "html.parser")
+    rows = {}
+    for tr in soup.find_all("tr"):
+        cells = tr.find_all(["td", "th"])
+        if len(cells) < 2:
+            continue
+        key = re.sub(r"\s+", " ", cells[0].get_text(" ", strip=True))
+        val = re.sub(r"\s+", " ", cells[-1].get_text(" ", strip=True))
+        if key and val and key != val:
+            rows[key] = val
+    return rows
+
+
+def _parse_bvc_live_page(html: str) -> dict:
+    """Label-based BVC instrument/quote parser — resilient to CSS/DOM changes."""
+    rows = _parse_table_rows(html)
+    if not rows:
+        return {"price": None, "open": None, "high": None, "low": None,
+                "qty": None, "vol": None, "ntrans": None, "cap": None,
+                "error": "no table rows found"}
+    price  = _find_in_rows(rows, ["Cours (MAD)", "Cours DH", "Dernier", "Last Price", "Price"])
+    open_  = _find_in_rows(rows, ["Ouverture", "Opening"])
+    high   = _find_in_rows(rows, ["Plus haut", "High"])
+    low    = _find_in_rows(rows, ["Plus bas", "Low"])
+    qty    = _find_in_rows(rows, ["Quantité échangée", "Quantity", "Titres échangés", "Qty"])
+    vol    = _find_in_rows(rows, ["Volume des échanges", "Volume", "Volume DH"])
+    ntrans = _find_in_rows(rows, ["Nombre de transactions", "Nombre de contrats", "Transactions"])
+    cap    = _find_in_rows(rows, ["Capitalisation", "Capitalization"])
+    return {"price": _clean_num(price), "open": _clean_num(open_),
+            "high": _clean_num(high), "low": _clean_num(low),
+            "qty": _clean_num(qty), "vol": _clean_num(vol),
+            "ntrans": _clean_num(ntrans), "cap": _clean_num(cap), "error": None}
+
+
 def _parse_bvc_html(html: str, lang: str = "fr") -> dict:
+    """Richer parser — extracts change %, prev close, cap, etc. with FR/EN labels."""
     result = {
         "price": None, "change_pct": None, "open": None,
         "high": None, "low": None, "prev_close": None,
@@ -365,7 +423,6 @@ def _parse_bvc_html(html: str, lang: str = "fr") -> dict:
     }
     data = {}
     try:
-        from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, "html.parser")
         for tr in soup.find_all("tr"):
             th = tr.find("th"); td = tr.find("td")
@@ -444,6 +501,7 @@ def _parse_bvc_html(html: str, lang: str = "fr") -> dict:
 
 
 def scrape_bvc_ticker(ticker: str) -> dict:
+    """Robust multi-URL scraper: table-label parser first, richer parser as enrichment."""
     result = {
         "ticker": ticker, "scrape_ts": datetime.now().isoformat(),
         "price": None, "change_pct": None, "open": None, "high": None,
@@ -452,32 +510,67 @@ def scrape_bvc_ticker(ticker: str) -> dict:
     }
     UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-    url_fr = BVC_BASE_FR.format(ticker=ticker)
-    url_en = BVC_BASE_EN.format(ticker=ticker)
+    urls = [
+        BVC_BASE_FR.format(ticker=ticker),
+        BVC_BASE_EN.format(ticker=ticker),
+        "https://www.casablanca-bourse.com/fr/live-market/actions",
+        "https://www.casablanca-bourse.com/live-market/actions",
+    ]
+
+    def _merge_from(html: str, lang_hint: str = "fr") -> bool:
+        """Parse with both parsers and merge into `result`. Returns True if price found."""
+        try:
+            simple = _parse_bvc_live_page(html)
+        except Exception:
+            simple = {}
+        try:
+            rich = _parse_bvc_html(html, lang=lang_hint)
+        except Exception:
+            rich = {}
+        if simple.get("price") and simple["price"] > 0:
+            result["price"] = simple["price"]
+        elif rich.get("price") and rich["price"] > 0:
+            result["price"] = rich["price"]
+        if result["open"] is None:
+            result["open"] = simple.get("open") or rich.get("open")
+        if result["high"] is None:
+            result["high"] = simple.get("high") or rich.get("high")
+        if result["low"] is None:
+            result["low"] = simple.get("low") or rich.get("low")
+        if result["qty_traded"] is None:
+            result["qty_traded"] = simple.get("qty") or rich.get("qty_traded")
+        if result["volume_mad"] is None:
+            result["volume_mad"] = simple.get("vol") or rich.get("volume_mad")
+        if result["n_trans"] is None:
+            result["n_trans"] = simple.get("ntrans") or rich.get("n_trans")
+        if result["capitalisation"] is None:
+            result["capitalisation"] = simple.get("cap") or rich.get("capitalisation")
+        if result["change_pct"] is None:
+            result["change_pct"] = rich.get("change_pct")
+        if result["prev_close"] is None:
+            result["prev_close"] = rich.get("prev_close")
+        return result["price"] is not None and result["price"] > 0
+
+    # Try all URLs with the table-label parser
     try:
         import requests, urllib3
         urllib3.disable_warnings()
         http = requests.Session(); http.headers["User-Agent"] = UA
-        resp = http.get(url_fr, timeout=30, verify=False); resp.raise_for_status()
-        if len(resp.text) > 2000:
-            parsed = _parse_bvc_html(resp.text, lang="fr")
-            result.update(parsed); result["method"] = "requests/fr"
-            if result["price"] is not None and result["price"] > 0:
-                return result
+        for url in urls:
+            try:
+                resp = http.get(url, timeout=30, verify=False)
+                if resp.status_code != 200 or len(resp.text) < 2000:
+                    continue
+                lang = "en" if "/en/" in url else "fr"
+                if _merge_from(resp.text, lang):
+                    result["method"] = f"requests/table ({lang})"
+                    return result
+            except Exception as e:
+                result["error"] = (result.get("error") or "") + f" | {url}: {str(e)[:60]}"
     except Exception as e:
-        result["error"] = f"requests/fr: {str(e)[:80]}"
-    try:
-        import requests, urllib3
-        urllib3.disable_warnings()
-        http2 = requests.Session(); http2.headers["User-Agent"] = UA
-        resp2 = http2.get(url_en, timeout=30, verify=False)
-        if resp2.status_code == 200 and len(resp2.text) > 2000:
-            parsed2 = _parse_bvc_html(resp2.text, lang="en")
-            result.update(parsed2); result["method"] = "requests/en"
-            if result["price"] is not None and result["price"] > 0:
-                return result
-    except Exception as e2:
-        result["error"] = (result.get("error","") + f" | requests/en: {str(e2)[:60]}")
+        result["error"] = f"requests: {str(e)[:80]}"
+
+    # Selenium fallback
     try:
         from selenium import webdriver
         from selenium.webdriver.common.by import By
@@ -487,7 +580,7 @@ def scrape_bvc_ticker(ticker: str) -> dict:
         driver = webdriver.Chrome(service=_get_chrome_service(), options=opts)
         driver.execute_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        driver.get(url_fr)
+        driver.get(urls[0])
         try:
             WebDriverWait(driver, 25).until(
                 EC.presence_of_element_located((By.XPATH,
@@ -499,9 +592,9 @@ def scrape_bvc_ticker(ticker: str) -> dict:
         except Exception:
             time.sleep(5)
         html = driver.page_source; driver.quit()
-        parsed3 = _parse_bvc_html(html, lang="fr")
-        result.update(parsed3); result["method"] = "selenium/fr"
-        result["error"] = None if result["price"] else "Selenium/fr: price not found"
+        _merge_from(html, "fr")
+        result["method"] = "selenium/table"
+        result["error"] = None if result["price"] else "Selenium: price not found"
     except ImportError:
         result["error"] = "selenium non installé"; result["method"] = "selenium_missing"
     except Exception as e:
@@ -519,46 +612,74 @@ MASI20_INDEX_URL = "https://www.casablanca-bourse.com/fr/live-market/indices/MSI
 
 
 def scrape_masi20_index() -> dict:
+    """Tolerant MASI20 index scraper — multi-URL + generic table scan fallback."""
     result = {"scrape_ts": datetime.now().isoformat(), "valeur": None, "haut": None,
               "bas": None, "var_veille": None, "var_ytd": None, "method": None, "error": None}
     UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-    try:
-        import requests
-        resp = requests.get(MASI20_INDEX_URL, timeout=20, headers={"User-Agent": UA}, verify=False)
-        resp.raise_for_status(); html = resp.text; result["method"] = "requests"
-        INDEX_FIELDS = [("Valeur","valeur"),("Plus haut","haut"),("Plus bas","bas"),
-                        ("Variation veille","var_veille"),("Variation / veille","var_veille"),
-                        ("Variation 31/12","var_ytd"),("Variation depuis 31/12","var_ytd"),
-                        ("Variation YTD","var_ytd")]
-        for label_prefix, key in INDEX_FIELDS:
-            if result[key] is not None:
+    urls = [
+        MASI20_INDEX_URL,
+        "https://www.casablanca-bourse.com/en/live-market/indices/MSI20?pwa=1",
+        "https://www.casablanca-bourse.com/fr/live-market/indices/cours?symbol=MSI20",
+        "https://www.casablanca-bourse.com/live-market/indices/cours?symbol=MSI20",
+        "https://futures.casablanca-bourse.com/",
+    ]
+    for url in urls:
+        try:
+            resp = requests.get(url, timeout=20, headers={"User-Agent": UA}, verify=False)
+            if resp.status_code != 200:
                 continue
-            pat = (r"<th[^>]*>\s*" + re.escape(label_prefix) +
-                   r"[^<]*</th>\s*<td[^>]*>.*?<span\s+dir=[\"']ltr[\"']>([^<]+)</span>")
-            m = re.search(pat, html, re.DOTALL | re.IGNORECASE)
-            if m:
-                result[key] = _clean_num(m.group(1).strip())
-        if result["valeur"] is None:
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(html, "html.parser"); rows_data = {}
-            for row in soup.find_all("tr"):
-                cells = row.find_all(["td", "th"])
-                if len(cells) >= 2:
-                    k = cells[0].get_text(" ", strip=True); v = cells[-1].get_text(" ", strip=True)
-                    if k and v and 1 < len(k) < 80:
-                        rows_data[k] = v
-            for lbl, key in [("Valeur","valeur"),("Plus haut","haut"),("Plus bas","bas"),
-                             ("Variation veille","var_veille"),("Variation 31/12","var_ytd")]:
-                if result[key] is None:
-                    raw = next((v for k, v in rows_data.items() if lbl.lower() in k.lower()), None)
-                    if raw:
-                        result[key] = _clean_num(raw)
-        if result["valeur"] is None or result["valeur"] == 0:
-            raise ValueError("valeur not found via requests")
-        return result
-    except Exception as e:
-        result["error"] = str(e)[:120]
+            html = resp.text
+            result["method"] = "requests"
+            # 1) Regex: <th>Label</th> … <span dir="ltr">value</span>
+            INDEX_FIELDS = [("Valeur","valeur"),("Plus haut","haut"),("Plus bas","bas"),
+                            ("Variation veille","var_veille"),("Variation / veille","var_veille"),
+                            ("Variation 31/12","var_ytd"),("Variation depuis 31/12","var_ytd"),
+                            ("Variation YTD","var_ytd")]
+            for label_prefix, key in INDEX_FIELDS:
+                if result[key] is not None:
+                    continue
+                pat = (r"<th[^>]*>\s*" + re.escape(label_prefix) +
+                       r"[^<]*</th>\s*<td[^>]*>.*?<span\s+dir=[\"']ltr[\"']>([^<]+)</span>")
+                m = re.search(pat, html, re.DOTALL | re.IGNORECASE)
+                if m:
+                    result[key] = _clean_num(m.group(1).strip())
+            # 2) Generic row parser
+            if result["valeur"] is None:
+                soup = BeautifulSoup(html, "html.parser"); rows_data = {}
+                for row in soup.find_all("tr"):
+                    cells = row.find_all(["td", "th"])
+                    if len(cells) >= 2:
+                        k = cells[0].get_text(" ", strip=True)
+                        v = cells[-1].get_text(" ", strip=True)
+                        if k and v and 1 < len(k) < 80:
+                            rows_data[k] = v
+                for lbl, key in [("Valeur","valeur"),("Plus haut","haut"),("Plus bas","bas"),
+                                 ("Variation veille","var_veille"),("Variation 31/12","var_ytd")]:
+                    if result[key] is None:
+                        raw = next((v for k, v in rows_data.items()
+                                    if lbl.lower() in k.lower()), None)
+                        if raw:
+                            result[key] = _clean_num(raw)
+                # 3) Tolerant scan: any plausible 4-5 digit index value inside a MASI table
+                if result["valeur"] is None:
+                    for tbl in soup.find_all("table"):
+                        text_up = tbl.get_text(" ", strip=True).upper()
+                        if "MASI" not in text_up:
+                            continue
+                        found = False
+                        for tr in tbl.find_all("tr"):
+                            cells = [c.get_text(strip=True) for c in tr.find_all(["td", "th"])]
+                            for c in cells:
+                                v = _clean_num(c)
+                                if v and 1000 < v < 2000 and not _is_year(v):
+                                    result["valeur"] = v; found = True; break
+                            if found: break
+                        if found: break
+            if result["valeur"] is not None and result["valeur"] > 0:
+                return result
+        except Exception as e:
+            result["error"] = str(e)[:120]
     return result
 
 
@@ -719,6 +840,7 @@ def append_scrape_to_excel(ticker: str, scrape: dict, target_date: date, data_di
             return f"🔒 {ticker}: verrouillé"
         return f"✅ {ticker}: created {target_date.strftime('%d/%m/%Y')} → {scrape['price']:.2f} MAD {tag}"
 
+
 def scrape_futures_selenium() -> dict:
     result = {"scrape_ts": datetime.now().isoformat(), "futures_price": None, "change": None,
               "change_pct": None, "volume": None, "open_interest": None, "open": None,
@@ -752,7 +874,6 @@ def scrape_futures_selenium() -> dict:
         except Exception:
             time.sleep(10)
         html = driver.page_source; driver.quit()
-        from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, "html.parser")
         rows_data = {}
         for row in soup.find_all("tr"):
@@ -1367,13 +1488,6 @@ def _get_live_prices(tickers, sess):
     return result
 
 
-def _is_year(v):
-    try:
-        return 1990 <= float(v) <= 2100 and float(v) == int(float(v))
-    except Exception:
-        return False
-
-
 def _get_live_masi20(sess, prices_df):
     def _valid(v):
         try:
@@ -1403,8 +1517,10 @@ def _get_live_masi20(sess, prices_df):
 
 
 def _get_market_futures_prices():
-    LABEL_MAP = {"SEP26":"SEP26","DEC26":"DEC26","MAR27":"MAR27",
-                 "JUI27":"JUI27","JUN27":"JUI27","JUI 27":"JUI27","JUN 27":"JUI27"}
+    LABEL_MAP = {"SEP27":"SEP27", "SEP 27":"SEP27",
+                 "DEC26":"DEC26", "DEC 26":"DEC26",
+                 "MAR27":"MAR27", "MAR 27":"MAR27",
+                 "JUI27":"JUI27", "JUN27":"JUI27", "JUI 27":"JUI27", "JUN 27":"JUI27"}
     result = {}
     for fname in ["futures_selenium.json", "futures_manual.json"]:
         lf = LOG_DIR / fname
@@ -1446,7 +1562,7 @@ def _get_market_futures_prices():
 
 
 FUTURES_CONTRACTS = [
-    ("MASI20 FUTURE SEP26",  ["SEP26","SEP 26"]),
+    ("MASI20 FUTURE SEP27",  ["SEP27","SEP 27"]),
     ("MASI20 FUTURE DEC26",  ["DEC26","DEC 26"]),
     ("MASI20 FUTURE MAR27",  ["MAR27","MAR 27"]),
     ("MASI20 FUTURE JUI27",  ["JUI27","JUN27","JUI 27","JUN 27"]),
@@ -1577,9 +1693,12 @@ def _build_futures_tables(data):
 # ─────────────────────────────────────────────────────────────────────────────
 #  ══ MASI20 FUTURES PRICER CONSTANTS  ═══════════════════════════════════════
 # ─────────────────────────────────────────────────────────────────────────────
+# SEP26 rolled to SEP27 — expiry fixed at 17/09/2027 per the rollover instruction.
 FUTURES_EXPIRIES = {
-    "SEP26": third_friday_expiry(2026, 9),  "DEC26": third_friday_expiry(2026, 12),
-    "MAR27": third_friday_expiry(2027, 3),  "JUI27": third_friday_expiry(2027, 6),
+    "SEP27": date(2027, 9, 17),
+    "DEC26": third_friday_expiry(2026, 12),
+    "MAR27": third_friday_expiry(2027, 3),
+    "JUI27": third_friday_expiry(2027, 6),
 }
 BKAM_LOG = LOG_DIR / "bkam_rates.json"
 
@@ -1630,7 +1749,6 @@ def scrape_bkam_rates_selenium():
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
-        from bs4 import BeautifulSoup
         opts = _get_chrome_opts(headless=True)
         driver = webdriver.Chrome(service=_get_chrome_service(), options=opts)
         driver.execute_script(
@@ -2610,12 +2728,12 @@ def page_rebalance(prices, volumes):
 HEDGE_BOOKS_FILE = RESULTS_DIR / "hedge_books.json"
 _GH_HEDGE_PATH   = "data/hedge_books.json"
 
-# Four active MASI20 futures contracts (Classeur1 maturity labels)
-HEDGE_CONTRACTS = ["FMASI20SEP26", "FMASI20DEC26", "FMASI20MAR27", "FMASI20JUI27"]
+# Four active MASI20 futures contracts (Classeur1 maturity labels — SEP rolled to SEP27)
+HEDGE_CONTRACTS = ["FMASI20SEP27", "FMASI20DEC26", "FMASI20MAR27", "FMASI20JUI27"]
 
 # Example seed (Classeur1.xlsx values on SEP/DEC/MAR; new JUI27 front-rolled at zero)
 _CLASSEUR1_SEED = {
-    "FMASI20SEP26": {"Av. Quantity": -20, "CMP": 1400.20, "Last Price": 1384.08,
+    "FMASI20SEP27": {"Av. Quantity": -20, "CMP": 1400.20, "Last Price": 1384.08,
                      "Realized PNL": 28872.0, "Unrealized PNL": 3224.0},
     "FMASI20DEC26": {"Av. Quantity": -30, "CMP": 1400.20, "Last Price": 1384.08,
                      "Realized PNL": 15490.0, "Unrealized PNL": 4836.0},
@@ -2627,7 +2745,7 @@ _CLASSEUR1_SEED = {
 
 
 def _hedge_maturity_label(symbol: str) -> str:
-    """FMASI20SEP26 → SEP26."""
+    """FMASI20SEP27 → SEP27."""
     return symbol.replace("FMASI20", "").strip() or symbol
 
 
@@ -2817,7 +2935,7 @@ def page_hedge(prices, meta):
         num_rows="dynamic",          # ← add / delete contracts by hand
         column_config={
             "Symbol":       st.column_config.TextColumn("Symbol", required=True,
-                            help="Code du contrat, ex: FMASI20SEP26 (modifiable / ajoutable)."),
+                            help="Code du contrat, ex: FMASI20SEP27 (modifiable / ajoutable)."),
             "Av. Quantity": st.column_config.NumberColumn("Av. Quantity (contrats)", step=1, format="%d"),
             "CMP":          st.column_config.NumberColumn("CMP (prix moyen)", min_value=0.0, step=0.01, format="%.2f"),
             "Last Price":   st.column_config.NumberColumn("Last Price", min_value=0.0, step=0.01, format="%.2f"),
@@ -3509,10 +3627,6 @@ def page_liquidity():
         wdict = latest[key]["weights"]
         if not wdict:
             continue
-        liq_norm_col = None
-        for cand in ["liq_norm", "Liq_norm", "score", "Amihud_norm", "norm"]:
-            if cand in df_liq.columns:
-                liq_norm_col = cand; break
         st.subheader(f"WAL — {method}")
         tickers = list(wdict.keys())
         weights = [wdict[t]*100 for t in tickers]
@@ -4021,7 +4135,7 @@ laisser une partie du risque à découvert. Le coût de cette marge est minime
     st.header("9 · PnL & métriques de suivi")
     st.latex(r"\text{PnL}_{\text{latent}} = q\,(P_{\text{last}} - P_{\text{CMP}})\,\text{lot}")
     st.latex(r"\text{PnL}_{\text{total}} = \text{PnL}_{\text{réalisé}} + \text{PnL}_{\text{latent}}")
-    st.markdown("**Vérification sur Classeur1.xlsx** — contrat SEP26 : "
+    st.markdown("**Vérification sur Classeur1.xlsx** — contrat SEP27 : "
                 "$q=-20$, $P_{\\text{CMP}}=1400.2$, $P_{\\text{last}}=1384.08$, lot=10 :")
     st.latex(r"-20\times(1384.08 - 1400.2)\times 10 = -20\times(-16.12)\times 10 = +3224\ \text{MAD}\ \checkmark")
     st.markdown("Ce qui correspond exactement à la colonne *Unrealized PNL* du fichier.")
