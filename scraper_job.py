@@ -7,11 +7,17 @@ Exact column schema matching original xlsx files (from LBV.xlsx reference):
   Volume des échanges | Nombre de contrats | Capitalisation | Cours ajusté
 
 Ticker list matches actual xlsx files in data/ folder.
+
+v2 changes (robustness):
+  • Table-label parser (row → key/value mapping) with multi-URL fallback
+  • Both parsers (rich <th>/<td> + generic row scan) merged into one result
+  • Tolerant MASI20 index scraper (5 URLs, 3 extraction layers)
 """
 from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import time
 from datetime import date, datetime
@@ -106,7 +112,6 @@ def _make_session() -> requests.Session:
 def _num(raw) -> float | None:
     if raw is None:
         return None
-    import re
     s = str(raw).strip().replace("\xa0","").replace("\u202f","").replace(" ","")
     s = re.sub(r"[^\d,\.\-\+]", "", s)
     if not s:
@@ -126,9 +131,56 @@ def _is_year(v: float) -> bool:
     return 1990 <= v <= 2100 and float(v) == int(v)
 
 
+# ── Robust table-label parsers (row → key/value mapping) ────────────────────
+def _find_in_rows(rows: dict, candidates: list):
+    for cand in candidates:
+        for k, v in rows.items():
+            if cand.lower() in str(k).lower():
+                return v
+    return None
+
+
+def _parse_table_rows(html: str) -> dict:
+    """Flatten every <tr> of the page into {first-cell: last-cell}."""
+    soup = BeautifulSoup(html, "html.parser")
+    rows = {}
+    for tr in soup.find_all("tr"):
+        cells = tr.find_all(["td", "th"])
+        if len(cells) < 2:
+            continue
+        key = re.sub(r"\s+", " ", cells[0].get_text(" ", strip=True))
+        val = re.sub(r"\s+", " ", cells[-1].get_text(" ", strip=True))
+        if key and val and key != val:
+            rows[key] = val
+    return rows
+
+
+def _parse_bvc_live_page(html: str) -> dict:
+    """Label-based BVC instrument parser — resilient to CSS/DOM changes."""
+    rows = _parse_table_rows(html)
+    if not rows:
+        return {"price": None, "open": None, "high": None, "low": None,
+                "qty": None, "vol": None, "ntrans": None, "cap": None,
+                "error": "no table rows found"}
+
+    price  = _find_in_rows(rows, ["Cours (MAD)", "Cours DH", "Dernier", "Last Price", "Price"])
+    open_  = _find_in_rows(rows, ["Ouverture", "Opening"])
+    high   = _find_in_rows(rows, ["Plus haut", "High"])
+    low    = _find_in_rows(rows, ["Plus bas", "Low"])
+    qty    = _find_in_rows(rows, ["Quantité échangée", "Quantity", "Titres échangés", "Qty"])
+    vol    = _find_in_rows(rows, ["Volume des échanges", "Volume", "Volume DH"])
+    ntrans = _find_in_rows(rows, ["Nombre de transactions", "Nombre de contrats", "Transactions"])
+    cap    = _find_in_rows(rows, ["Capitalisation", "Capitalization"])
+
+    return {"price": _num(price), "open": _num(open_),
+            "high": _num(high), "low": _num(low),
+            "qty": _num(qty), "vol": _num(vol),
+            "ntrans": _num(ntrans), "cap": _num(cap), "error": None}
+
+
 def _parse_page(html: str) -> dict:
     """
-    Parse BVC French instrument page.
+    Rich parser: uses <th>/<td> pair structure with <span dir="ltr">.
     French label → scrape key → Excel column:
       Cours (MAD)             → price    → Dernier Cours
       Ouverture               → open     → Ouverture
@@ -139,7 +191,6 @@ def _parse_page(html: str) -> dict:
       Quantité échangée       → qty      → Nombre de titres échangés
       Nombre de transactions  → ntrans   → Nombre de contrats
     """
-    import re
     result = {k: None for k in ["price","open","high","low","cap","vol","qty","ntrans"]}
 
     soup = BeautifulSoup(html, "html.parser")
@@ -175,27 +226,60 @@ def _parse_page(html: str) -> dict:
     return result
 
 
+def _merge_parsers(html: str) -> dict:
+    """Run both parsers and merge — prefer non-None values from either."""
+    try:
+        simple = _parse_bvc_live_page(html)
+    except Exception as e:
+        log.warning(f"      table-label parser failed: {e}")
+        simple = {}
+    try:
+        rich = _parse_page(html)
+    except Exception as e:
+        log.warning(f"      rich <th>/<td> parser failed: {e}")
+        rich = {}
+    return {
+        "price":  simple.get("price")  or rich.get("price"),
+        "open":   simple.get("open")   or rich.get("open"),
+        "high":   simple.get("high")   or rich.get("high"),
+        "low":    simple.get("low")    or rich.get("low"),
+        "qty":    simple.get("qty")    or rich.get("qty"),
+        "vol":    simple.get("vol")    or rich.get("vol"),
+        "ntrans": simple.get("ntrans") or rich.get("ntrans"),
+        "cap":    simple.get("cap")    or rich.get("cap"),
+    }
+
+
 def scrape_ticker(ticker: str, session: requests.Session) -> dict:
-    url = f"https://www.casablanca-bourse.com/fr/live-market/instruments/{ticker}?pwa=1"
+    """Robust multi-URL scraper — table-label parser first, rich parser as enrichment."""
+    urls = [
+        f"https://www.casablanca-bourse.com/fr/live-market/instruments/{ticker}?pwa=1",
+        f"https://www.casablanca-bourse.com/en/live-market/instruments/{ticker}?pwa=1",
+        "https://www.casablanca-bourse.com/fr/live-market/actions",
+        "https://www.casablanca-bourse.com/live-market/actions",
+    ]
+
     for attempt in range(3):
-        try:
-            r = session.get(url, timeout=30, verify=False)
-            log.info(f"      HTTP {r.status_code} | {len(r.text):,} chars")
-            if r.status_code == 403:
-                log.warning(f"      403 — refreshing cookies (attempt {attempt+1})")
-                time.sleep(3)
-                session.get("https://www.casablanca-bourse.com/", timeout=10, verify=False)
-                continue
-            if r.status_code == 200 and len(r.text) > 1000:
-                parsed = _parse_page(r.text)
-                log.info(f"      price={parsed['price']} open={parsed['open']} "
-                         f"high={parsed['high']} low={parsed['low']}")
-                if parsed.get("price") and parsed["price"] > 0:
-                    return parsed
-                log.warning("      price=None")
-        except Exception as e:
-            log.warning(f"      attempt {attempt+1}: {e}")
-            time.sleep(2)
+        for url in urls:
+            try:
+                r = session.get(url, timeout=30, verify=False)
+                log.info(f"      HTTP {r.status_code} | {len(r.text):,} chars | {url}")
+                if r.status_code == 403:
+                    log.warning(f"      403 — refreshing cookies (attempt {attempt+1})")
+                    session.get("https://www.casablanca-bourse.com/",
+                                timeout=10, verify=False)
+                    break  # break URL loop, retry outer attempt
+                if r.status_code == 200 and len(r.text) > 1000:
+                    parsed = _merge_parsers(r.text)
+                    log.info(f"      price={parsed['price']} open={parsed['open']} "
+                             f"high={parsed['high']} low={parsed['low']}")
+                    if parsed.get("price") and parsed["price"] > 0:
+                        return parsed
+                    log.warning("      price=None")
+            except Exception as e:
+                log.warning(f"      {url}: {e}")
+        time.sleep(2)
+
     return {"price": None, "error": "failed"}
 
 
@@ -269,9 +353,10 @@ def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
 
 def scrape_masi20(session: requests.Session) -> float | None:
     """
-    Scrape MASI20 spot value.
-    Guards against accidentally grabbing the year (2026) or other non-index numbers.
+    Tolerant MASI20 spot scraper.
+    Guards against grabbing the year (2026) or other non-index numbers.
     MASI20 is currently ~1300–1600. Valid range: 1000–2000, must not be a year integer.
+    Tries multiple URLs with 3 extraction layers per URL.
     """
     def _valid_masi(v: float | None) -> bool:
         if v is None:
@@ -280,45 +365,57 @@ def scrape_masi20(session: requests.Session) -> float | None:
             return False
         return 1000 < v < 2000   # tight range for MASI20
 
-    # Try futures page
-    try:
-        r = session.get("https://futures.casablanca-bourse.com/",
-                        timeout=20, verify=False)
-        soup = BeautifulSoup(r.text, "html.parser")
-        # Look for the MASI.20 / MARCHÉ COMPTANT section specifically
-        for table in soup.find_all("table"):
-            text = table.get_text(" ", strip=True).upper()
-            if "MASI" not in text:
-                continue
-            for row in table.find_all("tr"):
-                cells = [td.get_text(strip=True) for td in row.find_all(["td","th"])]
-                # The MASI20 row has: VALEUR | VEILLE | VARIATION | +HAUT | +BAS | DATE
-                # First numeric that passes _valid_masi is the Valeur
-                for cell in cells:
-                    v = _num(cell)
-                    if _valid_masi(v):
-                        log.info(f"      MASI20 from futures: {v}")
-                        return v
-    except Exception as e:
-        log.warning(f"      Futures error: {e}")
+    urls = [
+        "https://futures.casablanca-bourse.com/",
+        "https://www.casablanca-bourse.com/fr/live-market/indices/MSI20?pwa=1",
+        "https://www.casablanca-bourse.com/en/live-market/indices/MSI20?pwa=1",
+        "https://www.casablanca-bourse.com/fr/live-market/indices/cours?symbol=MSI20",
+        "https://www.casablanca-bourse.com/live-market/indices/cours?symbol=MSI20",
+    ]
 
-    # Fallback: BVC MASI20 index page
-    try:
-        r2 = session.get(
-            "https://www.casablanca-bourse.com/fr/live-market/indices/MSI20?pwa=1",
-            timeout=20, verify=False)
-        for tr in BeautifulSoup(r2.text, "html.parser").find_all("tr"):
-            th = tr.find("th")
-            td = tr.find("td")
-            if th and td and "valeur" in th.get_text(strip=True).lower():
-                span = td.find("span", attrs={"dir": "ltr"})
-                v = _num(span.get_text(strip=True) if span
-                         else td.get_text(" ", strip=True))
-                if _valid_masi(v):
-                    log.info(f"      MASI20 from BVC index: {v}")
-                    return v
-    except Exception as e:
-        log.warning(f"      BVC index error: {e}")
+    for url in urls:
+        try:
+            r = session.get(url, timeout=20, verify=False)
+            if r.status_code != 200:
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+
+            # Layer 1: <th>Valeur …</th><td>…<span dir="ltr">…</span></td>
+            for tr in soup.find_all("tr"):
+                th = tr.find("th")
+                td = tr.find("td")
+                if th and td and "valeur" in th.get_text(strip=True).lower():
+                    span = td.find("span", attrs={"dir": "ltr"})
+                    v = _num(span.get_text(strip=True) if span
+                             else td.get_text(" ", strip=True))
+                    if _valid_masi(v):
+                        log.info(f"      MASI20 (label) from {url}: {v}")
+                        return v
+
+            # Layer 2: generic row parser — label lookup
+            rows = _parse_table_rows(r.text)
+            for lbl in ["Valeur", "Valeur indice", "MSI20", "MASI 20", "Index Value"]:
+                raw = next((v for k, v in rows.items() if lbl.lower() in k.lower()), None)
+                if raw:
+                    v = _num(raw)
+                    if _valid_masi(v):
+                        log.info(f"      MASI20 (row) from {url}: {v}")
+                        return v
+
+            # Layer 3: tolerant scan — any MASI table, any plausible 4-5 digit value
+            for table in soup.find_all("table"):
+                text_up = table.get_text(" ", strip=True).upper()
+                if "MASI" not in text_up:
+                    continue
+                for row in table.find_all("tr"):
+                    cells = [c.get_text(strip=True) for c in row.find_all(["td", "th"])]
+                    for cell in cells:
+                        v = _num(cell)
+                        if _valid_masi(v):
+                            log.info(f"      MASI20 (scan) from {url}: {v}")
+                            return v
+        except Exception as e:
+            log.warning(f"      {url}: {e}")
 
     return None
 
