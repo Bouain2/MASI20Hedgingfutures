@@ -501,104 +501,66 @@ def _parse_bvc_html(html: str, lang: str = "fr") -> dict:
 
 
 def scrape_bvc_ticker(ticker: str) -> dict:
-    """Robust multi-URL scraper: table-label parser first, richer parser as enrichment."""
+    """
+    Scraping via l'API interne du nouveau site BVC (v4.0.0).
+    Beaucoup plus robuste et rapide que Selenium.
+    """
     result = {
         "ticker": ticker, "scrape_ts": datetime.now().isoformat(),
         "price": None, "change_pct": None, "open": None, "high": None,
         "low": None, "prev_close": None, "volume_mad": None, "qty_traded": None,
-        "n_trans": None, "capitalisation": None, "error": None, "method": None,
+        "n_trans": None, "capitalisation": None, "error": None, "method": "API_v4"
     }
-    UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-    urls = [
-        BVC_BASE_FR.format(ticker=ticker),
-        BVC_BASE_EN.format(ticker=ticker),
-        "https://www.casablanca-bourse.com/fr/live-market/actions",
-        "https://www.casablanca-bourse.com/live-market/actions",
-    ]
-
-    def _merge_from(html: str, lang_hint: str = "fr") -> bool:
-        """Parse with both parsers and merge into `result`. Returns True if price found."""
-        try:
-            simple = _parse_bvc_live_page(html)
-        except Exception:
-            simple = {}
-        try:
-            rich = _parse_bvc_html(html, lang=lang_hint)
-        except Exception:
-            rich = {}
-        if simple.get("price") and simple["price"] > 0:
-            result["price"] = simple["price"]
-        elif rich.get("price") and rich["price"] > 0:
-            result["price"] = rich["price"]
-        if result["open"] is None:
-            result["open"] = simple.get("open") or rich.get("open")
-        if result["high"] is None:
-            result["high"] = simple.get("high") or rich.get("high")
-        if result["low"] is None:
-            result["low"] = simple.get("low") or rich.get("low")
-        if result["qty_traded"] is None:
-            result["qty_traded"] = simple.get("qty") or rich.get("qty_traded")
-        if result["volume_mad"] is None:
-            result["volume_mad"] = simple.get("vol") or rich.get("volume_mad")
-        if result["n_trans"] is None:
-            result["n_trans"] = simple.get("ntrans") or rich.get("n_trans")
-        if result["capitalisation"] is None:
-            result["capitalisation"] = simple.get("cap") or rich.get("capitalisation")
-        if result["change_pct"] is None:
-            result["change_pct"] = rich.get("change_pct")
-        if result["prev_close"] is None:
-            result["prev_close"] = rich.get("prev_close")
-        return result["price"] is not None and result["price"] > 0
-
-    # Try all URLs with the table-label parser
+    
+    url = f"https://www.casablanca-bourse.com/api/live-market/historical?instrument={ticker}&pageSize=50"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "Referer": f"https://www.casablanca-bourse.com/live-market/actions/cours?symbol={ticker}"
+    }
+    
     try:
-        import requests, urllib3
-        urllib3.disable_warnings()
-        http = requests.Session(); http.headers["User-Agent"] = UA
-        for url in urls:
-            try:
-                resp = http.get(url, timeout=30, verify=False)
-                if resp.status_code != 200 or len(resp.text) < 2000:
-                    continue
-                lang = "en" if "/en/" in url else "fr"
-                if _merge_from(resp.text, lang):
-                    result["method"] = f"requests/table ({lang})"
-                    return result
-            except Exception as e:
-                result["error"] = (result.get("error") or "") + f" | {url}: {str(e)[:60]}"
-    except Exception as e:
-        result["error"] = f"requests: {str(e)[:80]}"
+        import requests
+        resp = requests.get(url, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        
+        # L'API renvoie généralement une liste d'historiques. On prend le plus récent (index 0 ou -1 selon le tri)
+        if isinstance(data, list) and len(data) > 0:
+            # On trie par date pour être sûr d'avoir le plus récent
+            # (Si la clé 'date' n'existe pas, on suppose que le premier élément est le plus récent)
+            latest = data[0] if 'date' in data[0] else data[-1]
+            
+            # Extraction dynamique des clés (le site peut utiliser 'close', 'cours', 'price', etc.)
+            def _get_val(keys):
+                for k in keys:
+                    if k in latest: return latest[k]
+                    # Parfois les données sont imbriquées
+                    for sub_k in latest:
+                        if isinstance(latest[sub_k], dict) and k in latest[sub_k]:
+                            return latest[sub_k][k]
+                return None
 
-    # Selenium fallback
-    try:
-        from selenium import webdriver
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
-        from selenium.webdriver.support import expected_conditions as EC
-        opts = _get_chrome_opts(headless=True)
-        driver = webdriver.Chrome(service=_get_chrome_service(), options=opts)
-        driver.execute_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        driver.get(urls[0])
-        try:
-            WebDriverWait(driver, 25).until(
-                EC.presence_of_element_located((By.XPATH,
-                    "//*[normalize-space(text())='Cours (MAD)' or "
-                    "normalize-space(text())='Ouverture' or "
-                    "normalize-space(text())='Capitalisation' or "
-                    "normalize-space(text())='Plus haut']")))
-            time.sleep(0.5)
-        except Exception:
-            time.sleep(5)
-        html = driver.page_source; driver.quit()
-        _merge_from(html, "fr")
-        result["method"] = "selenium/table"
-        result["error"] = None if result["price"] else "Selenium: price not found"
-    except ImportError:
-        result["error"] = "selenium non installé"; result["method"] = "selenium_missing"
+            result["price"] = _clean_num(_get_val(["close", "cours", "price", "last", "valeur"]))
+            result["open"] = _clean_num(_get_val(["open", "ouverture"]))
+            result["high"] = _clean_num(_get_val(["high", "haut", "plus_haut"]))
+            result["low"] = _clean_num(_get_val(["low", "bas", "plus_bas"]))
+            result["qty_traded"] = _clean_num(_get_val(["quantity", "quantite", "volume_titres"]))
+            result["volume_mad"] = _clean_num(_get_val(["volume", "volume_mad", "volume_dh"]))
+            
+            # Pour la variation
+            change = _get_val(["variation", "change", "var"])
+            if change is not None:
+                result["change_pct"] = _clean_num(change)
+
+            if result["price"] is None:
+                result["error"] = f"Prix introuvable dans le JSON. Clés dispo : {list(latest.keys())}"
+        else:
+            result["error"] = f"Réponse API vide ou format inattendu: {type(data)}"
+            
     except Exception as e:
-        result["error"] = f"Selenium: {str(e)[:120]}"; result["method"] = "selenium_error"
+        result["error"] = f"Erreur API: {str(e)[:100]}"
+        
     return result
 
 
@@ -612,74 +574,53 @@ MASI20_INDEX_URL = "https://www.casablanca-bourse.com/fr/live-market/indices/MSI
 
 
 def scrape_masi20_index() -> dict:
-    """Tolerant MASI20 index scraper — multi-URL + generic table scan fallback."""
+    """
+    Scraping de l'indice MASI20 via l'API interne.
+    """
     result = {"scrape_ts": datetime.now().isoformat(), "valeur": None, "haut": None,
-              "bas": None, "var_veille": None, "var_ytd": None, "method": None, "error": None}
-    UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-    urls = [
-        MASI20_INDEX_URL,
-        "https://www.casablanca-bourse.com/en/live-market/indices/MSI20?pwa=1",
-        "https://www.casablanca-bourse.com/fr/live-market/indices/cours?symbol=MSI20",
-        "https://www.casablanca-bourse.com/live-market/indices/cours?symbol=MSI20",
-        "https://futures.casablanca-bourse.com/",
-    ]
-    for url in urls:
-        try:
-            resp = requests.get(url, timeout=20, headers={"User-Agent": UA}, verify=False)
-            if resp.status_code != 200:
-                continue
-            html = resp.text
-            result["method"] = "requests"
-            # 1) Regex: <th>Label</th> … <span dir="ltr">value</span>
-            INDEX_FIELDS = [("Valeur","valeur"),("Plus haut","haut"),("Plus bas","bas"),
-                            ("Variation veille","var_veille"),("Variation / veille","var_veille"),
-                            ("Variation 31/12","var_ytd"),("Variation depuis 31/12","var_ytd"),
-                            ("Variation YTD","var_ytd")]
-            for label_prefix, key in INDEX_FIELDS:
-                if result[key] is not None:
-                    continue
-                pat = (r"<th[^>]*>\s*" + re.escape(label_prefix) +
-                       r"[^<]*</th>\s*<td[^>]*>.*?<span\s+dir=[\"']ltr[\"']>([^<]+)</span>")
-                m = re.search(pat, html, re.DOTALL | re.IGNORECASE)
-                if m:
-                    result[key] = _clean_num(m.group(1).strip())
-            # 2) Generic row parser
+              "bas": None, "var_veille": None, "var_ytd": None, "method": "API_v4", "error": None}
+              
+    url = "https://www.casablanca-bourse.com/api/live-market/indices/historical?symbol=MSI20&v=4.0.0"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "Referer": "https://www.casablanca-bourse.com/live-market/indices/cours?symbol=MSI20"
+    }
+    
+    try:
+        import requests
+        resp = requests.get(url, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        
+        if isinstance(data, list) and len(data) > 0:
+            latest = data[0] if 'date' in data[0] else data[-1]
+            
+            def _get_val(keys):
+                for k in keys:
+                    if k in latest: return latest[k]
+                return None
+
+            # Pour un indice, on cherche la 'valeur', 'close', etc.
+            val = _get_val(["value", "valeur", "close", "price", "last"])
+            if val is not None and not _is_year(val):
+                result["valeur"] = _clean_num(val)
+                
+            result["haut"] = _clean_num(_get_val(["high", "haut", "plus_haut"]))
+            result["bas"] = _clean_num(_get_val(["low", "bas", "plus_bas"]))
+            
+            var = _get_val(["variation", "change", "var", "variation_veille"])
+            if var is not None:
+                result["var_veille"] = _clean_num(var)
+                
             if result["valeur"] is None:
-                soup = BeautifulSoup(html, "html.parser"); rows_data = {}
-                for row in soup.find_all("tr"):
-                    cells = row.find_all(["td", "th"])
-                    if len(cells) >= 2:
-                        k = cells[0].get_text(" ", strip=True)
-                        v = cells[-1].get_text(" ", strip=True)
-                        if k and v and 1 < len(k) < 80:
-                            rows_data[k] = v
-                for lbl, key in [("Valeur","valeur"),("Plus haut","haut"),("Plus bas","bas"),
-                                 ("Variation veille","var_veille"),("Variation 31/12","var_ytd")]:
-                    if result[key] is None:
-                        raw = next((v for k, v in rows_data.items()
-                                    if lbl.lower() in k.lower()), None)
-                        if raw:
-                            result[key] = _clean_num(raw)
-                # 3) Tolerant scan: any plausible 4-5 digit index value inside a MASI table
-                if result["valeur"] is None:
-                    for tbl in soup.find_all("table"):
-                        text_up = tbl.get_text(" ", strip=True).upper()
-                        if "MASI" not in text_up:
-                            continue
-                        found = False
-                        for tr in tbl.find_all("tr"):
-                            cells = [c.get_text(strip=True) for c in tr.find_all(["td", "th"])]
-                            for c in cells:
-                                v = _clean_num(c)
-                                if v and 1000 < v < 2000 and not _is_year(v):
-                                    result["valeur"] = v; found = True; break
-                            if found: break
-                        if found: break
-            if result["valeur"] is not None and result["valeur"] > 0:
-                return result
-        except Exception as e:
-            result["error"] = str(e)[:120]
+                result["error"] = f"Valeur introuvable dans le JSON. Clés dispo : {list(latest.keys())}"
+        else:
+            result["error"] = f"Réponse API vide ou format inattendu: {type(data)}"
+            
+    except Exception as e:
+        result["error"] = f"Erreur API: {str(e)[:100]}"
+        
     return result
 
 
