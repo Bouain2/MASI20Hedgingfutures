@@ -2373,6 +2373,28 @@ def discount_factor(zero_rates, T_years):
     return math.exp(-z * T_years)
 
 
+def _add_years(d: date, n: int) -> date:
+    try:
+        return d.replace(year=d.year + n)
+    except ValueError:                      # 29 Feb → 28 Feb
+        return d.replace(year=d.year + n, day=28)
+
+
+def _dividend_occurrences(pay_date: date, t0: date, expiry: date) -> list:
+    """Payment dates falling in (t0, expiry]. A dividend already paid is assumed to
+    recur on the same calendar date in later years with the same amount, so long
+    contracts (e.g. SEP27 seen from Dec 2026) still carry next summer's dividends.
+    Returns [(date, years_shifted)]; years_shifted = 0 for the declared date."""
+    out, k = [], 0
+    d = pay_date
+    while d <= t0:                          # roll forward past today
+        k += 1; d = _add_years(pay_date, k)
+    while d <= expiry:
+        out.append((d, k))
+        k += 1; d = _add_years(pay_date, k)
+    return out
+
+
 def price_futures_discrete(S, T_years, expiry, r, prices_today, t0=None, zero_rates=None):
     t0 = t0 or date.today(); div_rows = []; r_cont = r
     sum_Ni_Pi = 0.0
@@ -2383,22 +2405,30 @@ def price_futures_discrete(S, T_years, expiry, r, prices_today, t0=None, zero_ra
     for ticker, (div_mad, pay_date) in DIVIDEND_SCHEDULE.items():
         Ni = MASI20_FLOAT_SHARES.get(ticker, 0.0)
         if Ni <= 0 or div_mad <= 0: continue
-        if pay_date <= t0 or pay_date > expiry:
-            status = "exclu (passé)" if pay_date <= t0 else "exclu (après expiry)"
+        occ = _dividend_occurrences(pay_date, t0, expiry)
+        if not occ:
+            nxt = pay_date
+            k = 0
+            while nxt <= t0:
+                k += 1; nxt = _add_years(pay_date, k)
             div_rows.append({"Ticker": ticker, "Div (MAD)": div_mad,
-                             "Date paiement": pay_date.strftime("%d/%m/%Y"), "t_i (ans)": "—",
-                             "di×exp(−r×ti)": "—", "Nᵢ×di_disc": "—", "Statut": status})
+                             "Date paiement": nxt.strftime("%d/%m/%Y"), "t_i (ans)": "—",
+                             "di×exp(−r×ti)": "—", "Nᵢ×di_disc": "—",
+                             "Statut": "exclu (après expiry)" + (" — projeté" if k else "")})
             continue
         Pi = prices_today.get(ticker, 0.0)
         if Pi <= 0: continue
-        t_i = (pay_date - t0).days / 365.0
-        di_disc = div_mad * math.exp(-r_cont * t_i)
-        contrib = Ni * di_disc; sum_Ni_div_disc += contrib
-        div_rows.append({"Ticker": ticker, "Div (MAD)": div_mad, "Cours (MAD)": round(Pi, 2),
-                         "Nᵢ (float sh.)": Ni, "t_i (ans)": round(t_i, 4),
-                         "r_cont (%)": round(r_cont * 100, 4),
-                         "di×exp(−r×ti)": round(di_disc, 6), "Nᵢ×di_disc": round(contrib, 2),
-                         "Date paiement": pay_date.strftime("%d/%m/%Y"), "Statut": "inclus"})
+        for d_pay, shifted in occ:
+            t_i = (d_pay - t0).days / 365.0
+            di_disc = div_mad * math.exp(-r_cont * t_i)
+            contrib = Ni * di_disc; sum_Ni_div_disc += contrib
+            div_rows.append({"Ticker": ticker, "Div (MAD)": div_mad, "Cours (MAD)": round(Pi, 2),
+                             "Nᵢ (float sh.)": Ni, "t_i (ans)": round(t_i, 4),
+                             "r_cont (%)": round(r_cont * 100, 4),
+                             "di×exp(−r×ti)": round(di_disc, 6), "Nᵢ×di_disc": round(contrib, 2),
+                             "Date paiement": d_pay.strftime("%d/%m/%Y"),
+                             "Statut": "inclus" if shifted == 0
+                                       else f"inclus (projeté {d_pay.year})"})
     div_adjustment = S * (sum_Ni_div_disc / sum_Ni_Pi) if sum_Ni_Pi > 0 else 0.0
     S_net = S - div_adjustment; carry = math.exp(r_cont * T_years); F_discrete = S_net * carry
     return {"F_discrete": round(F_discrete, 4), "S": S, "T_years": round(T_years, 6),
@@ -4538,7 +4568,7 @@ des dividendes actualisés* / *short futures* est sans risque ; par absence
 d'arbitrage sa valeur croît au taux sans risque, d'où $F = (S-\mathrm{PV}_{\text{div}})e^{rT}$.
 Les dividendes sont pondérés par la **capitalisation flottante** $N_iP_i$ pour
 refléter leur poids réel dans l'indice, et actualisés à leur date de paiement $t_i$.
-Seuls les paiements compris entre la valorisation et l'expiration sont inclus.
+Seuls les paiements compris entre la valorisation et l'expiration sont inclus. Un dividende déjà payé est projeté à la même date l'année suivante, avec le même montant, jusqu'à ce qu'un nouveau calendrier soit saisi (statut « projeté » dans le détail).
 """)
 
     # ── 8. Couverture (hedge) ────────────────────────────────────────────────
