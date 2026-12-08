@@ -6,12 +6,16 @@ Exact column schema matching original xlsx files (from LBV.xlsx reference):
   +haut du jour | +bas du jour | Nombre de titres échangés |
   Volume des échanges | Nombre de contrats | Capitalisation | Cours ajusté
 
-Ticker list matches actual xlsx files in data/ folder.
-
-v2 changes (robustness):
-  • Table-label parser (row → key/value mapping) with multi-URL fallback
-  • Both parsers (rich <th>/<td> + generic row scan) merged into one result
-  • Tolerant MASI20 index scraper (5 URLs, 3 extraction layers)
+v3 (Dec 2026 BVC site redesign):
+  • New BVC addresses:  /live-market/actions/cours?symbol=ATW
+                        /live-market/indices/cours?symbol=MSI20
+  • Layout-independent extraction, tried in order:
+      1. JSON endpoints remembered from a previous run   (data/bvc_endpoints.json)
+      2. plain HTTP on the page → embedded JSON + label/value tables
+      3. headless Chrome (if selenium is installed): capture every JSON response
+         the page loads and find the record by symbol + field name
+  • MASI20 row now also stores plus haut / plus bas / variations
+  • Skips Moroccan public holidays as well as weekends
 """
 from __future__ import annotations
 
@@ -129,158 +133,422 @@ def _num(raw) -> float | None:
 def _is_year(v: float) -> bool:
     """Return True if v looks like a calendar year (1990–2100)."""
     return 1990 <= v <= 2100 and float(v) == int(v)
+# Moroccan public holidays (Islamic dates approximate — moon sighting may shift them)
+MOROCCO_HOLIDAYS = {
+    date(2026, 1, 1), date(2026, 1, 11), date(2026, 1, 14), date(2026, 3, 20), date(2026, 3, 21),
+    date(2026, 5, 1), date(2026, 5, 26), date(2026, 5, 27), date(2026, 6, 16),
+    date(2026, 7, 30), date(2026, 8, 14), date(2026, 8, 20), date(2026, 8, 21),
+    date(2026, 8, 25), date(2026, 11, 6), date(2026, 11, 18),
+    date(2027, 1, 1), date(2027, 1, 11), date(2027, 1, 14), date(2027, 3, 10), date(2027, 3, 11),
+    date(2027, 5, 1), date(2027, 5, 17), date(2027, 5, 18), date(2027, 6, 7),
+    date(2027, 7, 30), date(2027, 8, 14), date(2027, 8, 15), date(2027, 8, 20), date(2027, 8, 21),
+    date(2027, 11, 6), date(2027, 11, 18),
+}
 
 
-# ── Robust table-label parsers (row → key/value mapping) ────────────────────
-def _find_in_rows(rows: dict, candidates: list):
-    for cand in candidates:
-        for k, v in rows.items():
-            if cand.lower() in str(k).lower():
-                return v
-    return None
+# ─────────────────────────────────────────────────────────────────────────────
+#  Layout-independent BVC extraction (same engine as the Streamlit app)
+# ─────────────────────────────────────────────────────────────────────────────
+_clean_num = _num
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+BVC_URL_TEMPLATES = {
+    "index": [
+        "https://www.casablanca-bourse.com/live-market/indices/cours?symbol={symbol}",
+        "https://www.casablanca-bourse.com/fr/live-market/indices/cours?symbol={symbol}",
+        "https://www.casablanca-bourse.com/live-market/indices",
+    ],
+    "stock": [
+        "https://www.casablanca-bourse.com/live-market/actions/cours?symbol={symbol}&ce={ce}",
+        "https://www.casablanca-bourse.com/live-market/actions/cours?symbol={symbol}",
+        "https://www.casablanca-bourse.com/fr/live-market/actions/cours?symbol={symbol}",
+        "https://www.casablanca-bourse.com/live-market/actions",
+    ],
+}
+# BVC internal instrument code ("ce" URL parameter) — optional, add as needed.
+BVC_CE_CODES = {"ATW": "BCM130843"}
+_INDEX_ALIASES = {"MSI20": ["MSI20", "MASI20", "MASI 20", "MSI 20"]}
+ENDPOINTS_FILE = DATA_DIR / "bvc_endpoints.json"   # committed with data/ → persists
+
+# canonical field → (regex on a JSON key, regex on a visible label)
+_BVC_FIELDS = [
+    ("prev_close",     r"(veille|prev|previous|reference|ref_?price|clot\w*_?prec|cloture_?veille)",
+                       r"(cl[oô]ture\s*(de\s*la\s*)?veille|veille|pr[ée]c[ée]dent|previous)"),
+    ("ytd_pct",        r"(31_?12|ytd|year|annee|ann[ée]e|depuis_?le_?debut)",
+                       r"(31/12|ytd|depuis|d[ée]but\s*d'ann[ée]e|year)"),
+    ("change_pct",     r"(var\w*|change\w*|pct|percent|evolution)",
+                       r"(variation|var\.|change|[ée]volution)"),
+    ("high",           r"(haut|high|max)",            r"(plus\s*haut|\+\s*haut|haut|high)"),
+    ("low",            r"(bas\b|_bas|low|min)",       r"(plus\s*bas|\+\s*bas|\bbas\b|low)"),
+    ("open",           r"(ouv\w*|open\w*)",           r"(ouverture|opening|open)"),
+    ("capitalisation", r"(capital\w*|market_?cap)",   r"(capitalisation|capitalization)"),
+    ("qty_traded",     r"(quantit\w*|qty|volume_?titres|shares_?traded|nb_?titres)",
+                       r"(quantit[ée]|titres\s*[ée]chang|quantity)"),
+    ("n_trans",        r"(transac\w*|nb_?trans|trades?_?count|nombre_?de_?trans)",
+                       r"(transactions|nombre\s*de\s*contrats|trades)"),
+    ("volume_mad",     r"(volume\w*|turnover|montant)", r"(volume|montant|turnover)"),
+    ("price",          r"(cours\w*|last\w*|price|valeur|value|close|dernier\w*|current)",
+                       r"(^cours|dernier\s*cours|^valeur|^price|^last|cours\s*\(mad\))"),
+]
+_BVC_FIELD_KEYS = [f[0] for f in _BVC_FIELDS]
+# a key/label matching the field regex is still rejected if it matches its exclusion
+_BVC_EXCLUDE = {
+    "prev_close": r"(var|change|pct|percent|%|evol)",
+    "change_pct": r"(31|ytd|year|ann[ée]e|annee|[ée]chang|volume|montant)",
+    "volume_mad": r"(quantit|qty|titres|shares)",
+    "price":      r"(veille|prev|pr[ée]c|ref|haut|high|bas\b|low|ouv|open|var|pct|change|capital|volume)",
+}
 
 
-def _parse_table_rows(html: str) -> dict:
-    """Flatten every <tr> of the page into {first-cell: last-cell}."""
-    soup = BeautifulSoup(html, "html.parser")
-    rows = {}
-    for tr in soup.find_all("tr"):
-        cells = tr.find_all(["td", "th"])
-        if len(cells) < 2:
+def _as_num(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    return _clean_num(v) if isinstance(v, str) and re.search(r"\d", v) else None
+
+
+def _symbol_aliases(symbol: str) -> list:
+    return [a.upper() for a in _INDEX_ALIASES.get(symbol, [symbol])]
+
+
+def _iter_dicts(obj, depth=0):
+    if depth > 25:
+        return
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from _iter_dicts(v, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _iter_dicts(v, depth + 1)
+
+
+def _flat_numeric(d: dict, prefix="", depth=0) -> dict:
+    """Flatten one record (incl. JSON:API 'attributes') into {key_path: number}."""
+    out = {}
+    if depth > 3:
+        return out
+    for k, v in d.items():
+        kp = f"{prefix}{k}"
+        n = _as_num(v)
+        if n is not None:
+            out[kp.lower()] = n
+        elif isinstance(v, dict) and depth < 3:
+            out.update(_flat_numeric(v, kp + "_", depth + 1))
+    return out
+
+
+def _record_mentions(d: dict, aliases: list) -> bool:
+    for v in d.values():
+        if isinstance(v, str) and v.strip().upper() in aliases:
+            return True
+        if isinstance(v, dict):
+            for vv in v.values():
+                if isinstance(vv, str) and vv.strip().upper() in aliases:
+                    return True
+    return False
+
+
+def _fields_from_numeric(nums: dict) -> dict:
+    """Map {key: number} to canonical fields by key-name regex (first match wins)."""
+    res, used = {}, set()
+    for field, key_re, _ in _BVC_FIELDS:
+        for k, v in nums.items():
+            if k in used or field in res:
+                continue
+            if re.search(key_re, k, re.I):
+                ex = _BVC_EXCLUDE.get(field)
+                if ex and re.search(ex, k, re.I):
+                    continue
+                res[field] = v; used.add(k)
+    return res
+
+
+def _fields_from_json(obj, symbol: str) -> dict:
+    """Best record in a JSON blob that mentions the symbol (most mapped fields)."""
+    aliases = _symbol_aliases(symbol)
+    best, best_n = {}, 0
+    for d in _iter_dicts(obj):
+        if not _record_mentions(d, aliases):
             continue
-        key = re.sub(r"\s+", " ", cells[0].get_text(" ", strip=True))
-        val = re.sub(r"\s+", " ", cells[-1].get_text(" ", strip=True))
-        if key and val and key != val:
-            rows[key] = val
-    return rows
+        f = _fields_from_numeric(_flat_numeric(d))
+        if "price" in f and len(f) > best_n:
+            best, best_n = f, len(f)
+    return best
 
 
-def _parse_bvc_live_page(html: str) -> dict:
-    """Label-based BVC instrument parser — resilient to CSS/DOM changes."""
-    rows = _parse_table_rows(html)
-    if not rows:
-        return {"price": None, "open": None, "high": None, "low": None,
-                "qty": None, "vol": None, "ntrans": None, "cap": None,
-                "error": "no table rows found"}
-
-    price  = _find_in_rows(rows, ["Cours (MAD)", "Cours DH", "Dernier", "Last Price", "Price"])
-    open_  = _find_in_rows(rows, ["Ouverture", "Opening"])
-    high   = _find_in_rows(rows, ["Plus haut", "High"])
-    low    = _find_in_rows(rows, ["Plus bas", "Low"])
-    qty    = _find_in_rows(rows, ["Quantité échangée", "Quantity", "Titres échangés", "Qty"])
-    vol    = _find_in_rows(rows, ["Volume des échanges", "Volume", "Volume DH"])
-    ntrans = _find_in_rows(rows, ["Nombre de transactions", "Nombre de contrats", "Transactions"])
-    cap    = _find_in_rows(rows, ["Capitalisation", "Capitalization"])
-
-    return {"price": _num(price), "open": _num(open_),
-            "high": _num(high), "low": _num(low),
-            "qty": _num(qty), "vol": _num(vol),
-            "ntrans": _num(ntrans), "cap": _num(cap), "error": None}
-
-
-def _parse_page(html: str) -> dict:
-    """
-    Rich parser: uses <th>/<td> pair structure with <span dir="ltr">.
-    French label → scrape key → Excel column:
-      Cours (MAD)             → price    → Dernier Cours
-      Ouverture               → open     → Ouverture
-      Plus haut               → high     → +haut du jour
-      Plus bas                → low      → +bas du jour
-      Capitalisation          → cap      → Capitalisation
-      Volume des échanges     → vol      → Volume des échanges
-      Quantité échangée       → qty      → Nombre de titres échangés
-      Nombre de transactions  → ntrans   → Nombre de contrats
-    """
-    result = {k: None for k in ["price","open","high","low","cap","vol","qty","ntrans"]}
-
-    soup = BeautifulSoup(html, "html.parser")
-    data: dict[str, str] = {}
-    for tr in soup.find_all("tr"):
-        th = tr.find("th")
-        td = tr.find("td")
-        if th and td:
-            key  = th.get_text(strip=True)
-            span = td.find("span", attrs={"dir": "ltr"})
-            val  = span.get_text(strip=True) if span \
-                   else td.get_text(" ", strip=True).strip()
-            if key and val and key != val and len(key) < 60:
-                data[key] = val
-
-    log.info(f"      Labels: {list(data.keys())}")
-
-    LABEL_MAP = [
-        ("price",  ["Cours (MAD)"]),
-        ("open",   ["Ouverture"]),
-        ("high",   ["Plus haut"]),
-        ("low",    ["Plus bas"]),
-        ("cap",    ["Capitalisation", "Capitalisation (MAD)"]),
-        ("vol",    ["Volume des échanges (MAD)", "Volume des échanges", "Volume"]),
-        ("qty",    ["Quantité échangée", "Nombre de titres échangés"]),
-        ("ntrans", ["Nombre de transactions", "Nombre de contrats"]),
-    ]
-    for key, labels in LABEL_MAP:
-        for lbl in labels:
-            if lbl in data:
-                result[key] = _num(data[lbl])
+def _fields_from_labels(pairs: dict) -> dict:
+    """Map visible {label: value-text} pairs to canonical fields."""
+    res = {}
+    for field, _, lab_re in _BVC_FIELDS:
+        for lab, val in pairs.items():
+            if field in res:
                 break
-    return result
+            lab_n = re.sub(r"\s+", " ", str(lab)).strip().lower()
+            if len(lab_n) > 60 or not re.search(lab_re, lab_n, re.I):
+                continue
+            ex = _BVC_EXCLUDE.get(field)
+            if ex and re.search(ex, lab_n, re.I):
+                continue
+            m = re.search(r"[-+]?\d[\d\s  .,]*", str(val))
+            n = _clean_num(m.group()) if m else None
+            if n is not None:
+                res[field] = n
+    return res
 
 
-def _merge_parsers(html: str) -> dict:
-    """Run both parsers and merge — prefer non-None values from either."""
+def _labels_from_html(html: str) -> dict:
+    pairs = {}
     try:
-        simple = _parse_bvc_live_page(html)
-    except Exception as e:
-        log.warning(f"      table-label parser failed: {e}")
-        simple = {}
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "html.parser")
+        for tr in soup.find_all("tr"):
+            cells = tr.find_all(["th", "td"])
+            if len(cells) >= 2:
+                k = cells[0].get_text(" ", strip=True); v = cells[-1].get_text(" ", strip=True)
+                if k and v and k != v:
+                    pairs.setdefault(k, v)
+        for dt in soup.find_all("dt"):
+            dd = dt.find_next_sibling("dd")
+            if dd:
+                pairs.setdefault(dt.get_text(" ", strip=True), dd.get_text(" ", strip=True))
+    except Exception:
+        pass
+    return pairs
+
+
+def _embedded_json(html: str) -> list:
+    blobs = []
+    for m in re.finditer(r'<script[^>]*type=["\']application/(?:ld\+)?json["\'][^>]*>(.*?)</script>',
+                         html, re.S | re.I):
+        try:
+            blobs.append(json.loads(m.group(1)))
+        except Exception:
+            pass
+    # Next.js App Router streams data in self.__next_f.push([...,"<json>"])
+    for m in re.finditer(r'self\.__next_f\.push\(\[\d+,"(.*?)"\]\)', html, re.S):
+        try:
+            txt = json.loads('"' + m.group(1) + '"')
+            for jm in re.finditer(r'(\{.*\}|\[.*\])', txt, re.S):
+                try:
+                    blobs.append(json.loads(jm.group(1)))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return blobs
+
+
+_DOM_PAIRS_JS = r"""
+const pairs = {};
+const num = s => /\d/.test(s) && s.replace(/[^\d]/g,'').length >= 1 && s.length < 40;
+document.querySelectorAll('tr').forEach(tr => {
+  const c = tr.querySelectorAll('th,td');
+  if (c.length >= 2) { const k=c[0].innerText.trim(), v=c[c.length-1].innerText.trim();
+                       if (k && v && k!==v && k.length<60) pairs[k]=pairs[k]||v; }
+});
+document.querySelectorAll('dt').forEach(dt => { const dd = dt.nextElementSibling;
+  if (dd && dd.tagName==='DD') pairs[dt.innerText.trim()] = dd.innerText.trim(); });
+// generic "label element followed by a numeric element" (cards / grids)
+document.querySelectorAll('body *').forEach(el => {
+  if (el.children.length) return;
+  const t = (el.innerText||'').trim();
+  if (!t || t.length > 40 || num(t)) return;
+  let sib = el.nextElementSibling || (el.parentElement && el.parentElement.nextElementSibling);
+  for (let i=0; sib && i<2; i++) {
+    const v = (sib.innerText||'').trim();
+    if (num(v)) { if (!pairs[t]) pairs[t] = v; break; }
+    sib = sib.nextElementSibling;
+  }
+});
+return pairs;
+"""
+
+
+
+
+def _expand(tpl: str, symbol: str):
+    if "{ce}" in tpl:
+        ce = BVC_CE_CODES.get(symbol)
+        if not ce:
+            return None
+        tpl = tpl.replace("{ce}", ce)
+    return tpl.replace("{symbol}", symbol)
+
+
+def _load_endpoints() -> dict:
     try:
-        rich = _parse_page(html)
+        return json.loads(ENDPOINTS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def _save_endpoint(kind: str, symbol: str, url: str) -> None:
+    try:
+        tpl = url
+        if BVC_CE_CODES.get(symbol):
+            tpl = tpl.replace(BVC_CE_CODES[symbol], "{ce}")
+        if symbol:
+            tpl = tpl.replace(symbol, "{symbol}")
+        data = _load_endpoints()
+        lst = [t for t in data.get(kind, []) if t != tpl]
+        data[kind] = ([tpl] + lst)[:5]
+        ENDPOINTS_FILE.write_text(json.dumps(data, indent=2))
+        log.info(f"      endpoint remembered: {tpl}")
     except Exception as e:
-        log.warning(f"      rich <th>/<td> parser failed: {e}")
-        rich = {}
-    return {
-        "price":  simple.get("price")  or rich.get("price"),
-        "open":   simple.get("open")   or rich.get("open"),
-        "high":   simple.get("high")   or rich.get("high"),
-        "low":    simple.get("low")    or rich.get("low"),
-        "qty":    simple.get("qty")    or rich.get("qty"),
-        "vol":    simple.get("vol")    or rich.get("vol"),
-        "ntrans": simple.get("ntrans") or rich.get("ntrans"),
-        "cap":    simple.get("cap")    or rich.get("cap"),
-    }
+        log.warning(f"      could not save endpoint: {e}")
+
+
+class _Chrome:
+    """One lazily-started headless Chrome shared by the whole run (or None)."""
+    driver = None
+    tried = False
+
+    @classmethod
+    def get(cls):
+        if cls.tried:
+            return cls.driver
+        cls.tried = True
+        try:
+            from selenium import webdriver
+            from selenium.webdriver.chrome.options import Options
+            o = Options()
+            for a in ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+                      "--disable-gpu", "--window-size=1920,1080",
+                      "--disable-blink-features=AutomationControlled", f"user-agent={UA}"]:
+                o.add_argument(a)
+            o.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+            cls.driver = webdriver.Chrome(options=o)       # Selenium Manager finds the driver
+            cls.driver.execute_cdp_cmd("Network.enable", {})
+            log.info("    Headless Chrome started")
+        except Exception as e:
+            log.warning(f"    Chrome unavailable ({str(e)[:80]}) — HTTP only")
+            cls.driver = None
+        return cls.driver
+
+    @classmethod
+    def quit(cls):
+        try:
+            cls.driver and cls.driver.quit()
+        except Exception:
+            pass
+
+
+def bvc_fetch(kind: str, symbol: str, session: requests.Session) -> dict:
+    """Canonical fields (price, open, high, low, prev_close, change_pct, ytd_pct,
+    volume_mad, qty_traded, n_trans, capitalisation) for a stock or index."""
+    lo, hi = (300, 10000) if kind == "index" else (0.01, 1e6)
+    ok = lambda f: f.get("price") is not None and lo < f["price"] < hi
+
+    # 1) remembered endpoints
+    for tpl in _load_endpoints().get(kind, []):
+        url = _expand(tpl, symbol)
+        if not url:
+            continue
+        try:
+            r = session.get(url, timeout=15, verify=False)
+            f = _fields_from_json(r.json(), symbol) if r.ok else {}
+            if ok(f):
+                log.info(f"      api (remembered) {url}")
+                return f
+        except Exception as e:
+            log.warning(f"      api {url}: {str(e)[:60]}")
+
+    # 2) plain HTTP
+    for tpl in BVC_URL_TEMPLATES[kind]:
+        url = _expand(tpl, symbol)
+        if not url:
+            continue
+        try:
+            r = session.get(url, timeout=25, verify=False)
+            log.info(f"      HTTP {r.status_code} | {len(r.text):,} chars | {url}")
+            if r.status_code == 403:
+                session.get("https://www.casablanca-bourse.com/", timeout=10, verify=False)
+                continue
+            if not r.ok or len(r.text) < 1000:
+                continue
+            for blob in _embedded_json(r.text):
+                f = _fields_from_json(blob, symbol)
+                if ok(f):
+                    return f
+            f = _fields_from_labels(_labels_from_html(r.text))
+            if ok(f):
+                return f
+        except Exception as e:
+            log.warning(f"      {url}: {str(e)[:60]}")
+
+    # 3) headless Chrome + network capture
+    drv = _Chrome.get()
+    if drv is None:
+        return {}
+    for tpl in BVC_URL_TEMPLATES[kind]:
+        url = _expand(tpl, symbol)
+        if not url:
+            continue
+        try:
+            drv.get_log("performance")          # flush logs from the previous page
+            drv.get(url)
+        except Exception as e:
+            log.warning(f"      chrome get {url}: {str(e)[:60]}")
+            continue
+        seen, deadline = set(), time.time() + 20
+        while time.time() < deadline:
+            time.sleep(1.5)
+            try:
+                logs = drv.get_log("performance")
+            except Exception:
+                logs = []
+            for entry in logs:
+                try:
+                    msg = json.loads(entry["message"])["message"]
+                    if msg.get("method") != "Network.responseReceived":
+                        continue
+                    resp = msg["params"]["response"]; rid = msg["params"]["requestId"]
+                    if rid in seen or "json" not in (resp.get("mimeType") or "").lower():
+                        continue
+                    seen.add(rid)
+                    body = drv.execute_cdp_cmd("Network.getResponseBody", {"requestId": rid})
+                    f = _fields_from_json(json.loads(body.get("body") or "null"), symbol)
+                    if ok(f):
+                        log.info(f"      chrome/api {resp.get('url')}")
+                        _save_endpoint(kind, symbol, resp.get("url"))
+                        return f
+                except Exception:
+                    continue
+            try:
+                f = _fields_from_labels(drv.execute_script(_DOM_PAIRS_JS) or {})
+                if ok(f) and len(f) >= 3:
+                    log.info(f"      chrome/dom {url}")
+                    return f
+            except Exception:
+                pass
+    return {}
 
 
 def scrape_ticker(ticker: str, session: requests.Session) -> dict:
-    """Robust multi-URL scraper — table-label parser first, rich parser as enrichment."""
-    urls = [
-        f"https://www.casablanca-bourse.com/fr/live-market/instruments/{ticker}?pwa=1",
-        f"https://www.casablanca-bourse.com/en/live-market/instruments/{ticker}?pwa=1",
-        "https://www.casablanca-bourse.com/fr/live-market/actions",
-        "https://www.casablanca-bourse.com/live-market/actions",
-    ]
+    f = bvc_fetch("stock", ticker, session)
+    if not f.get("price"):
+        return {"price": None, "error": "failed"}
+    log.info(f"      price={f.get('price')} open={f.get('open')} "
+             f"high={f.get('high')} low={f.get('low')}")
+    return {"price": f.get("price"), "open": f.get("open"), "high": f.get("high"),
+            "low": f.get("low"), "qty": f.get("qty_traded"), "vol": f.get("volume_mad"),
+            "ntrans": f.get("n_trans"), "cap": f.get("capitalisation")}
 
-    for attempt in range(3):
-        for url in urls:
-            try:
-                r = session.get(url, timeout=30, verify=False)
-                log.info(f"      HTTP {r.status_code} | {len(r.text):,} chars | {url}")
-                if r.status_code == 403:
-                    log.warning(f"      403 — refreshing cookies (attempt {attempt+1})")
-                    session.get("https://www.casablanca-bourse.com/",
-                                timeout=10, verify=False)
-                    break  # break URL loop, retry outer attempt
-                if r.status_code == 200 and len(r.text) > 1000:
-                    parsed = _merge_parsers(r.text)
-                    log.info(f"      price={parsed['price']} open={parsed['open']} "
-                             f"high={parsed['high']} low={parsed['low']}")
-                    if parsed.get("price") and parsed["price"] > 0:
-                        return parsed
-                    log.warning("      price=None")
-            except Exception as e:
-                log.warning(f"      {url}: {e}")
-        time.sleep(2)
 
-    return {"price": None, "error": "failed"}
+def scrape_masi20(session: requests.Session) -> dict | None:
+    """MASI20 spot + high/low/variations. Rejects years and out-of-range values."""
+    f = bvc_fetch("index", "MSI20", session)
+    v = f.get("price")
+    if v is None or _is_year(v) or not (1000 < v < 2000):
+        return None
+    var = f.get("change_pct")
+    if var is None and f.get("prev_close"):
+        var = (v / f["prev_close"] - 1) * 100
+    return {"valeur": v, "haut": f.get("high"), "bas": f.get("low"),
+            "var_veille": var, "var_ytd": f.get("ytd_pct")}
 
 
 def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -351,87 +619,19 @@ def write_ticker(ticker: str, scrape: dict, target_date: date) -> str:
         return f"✅ created → {scrape['price']:.2f}"
 
 
-def scrape_masi20(session: requests.Session) -> float | None:
-    """
-    Tolerant MASI20 spot scraper.
-    Guards against grabbing the year (2026) or other non-index numbers.
-    MASI20 is currently ~1300–1600. Valid range: 1000–2000, must not be a year integer.
-    Tries multiple URLs with 3 extraction layers per URL.
-    """
-    def _valid_masi(v: float | None) -> bool:
-        if v is None:
-            return False
-        if _is_year(v):          # reject 2026, 2025, etc.
-            return False
-        return 1000 < v < 2000   # tight range for MASI20
-
-    urls = [
-        "https://futures.casablanca-bourse.com/",
-        "https://www.casablanca-bourse.com/fr/live-market/indices/MSI20?pwa=1",
-        "https://www.casablanca-bourse.com/en/live-market/indices/MSI20?pwa=1",
-        "https://www.casablanca-bourse.com/fr/live-market/indices/cours?symbol=MSI20",
-        "https://www.casablanca-bourse.com/live-market/indices/cours?symbol=MSI20",
-    ]
-
-    for url in urls:
-        try:
-            r = session.get(url, timeout=20, verify=False)
-            if r.status_code != 200:
-                continue
-            soup = BeautifulSoup(r.text, "html.parser")
-
-            # Layer 1: <th>Valeur …</th><td>…<span dir="ltr">…</span></td>
-            for tr in soup.find_all("tr"):
-                th = tr.find("th")
-                td = tr.find("td")
-                if th and td and "valeur" in th.get_text(strip=True).lower():
-                    span = td.find("span", attrs={"dir": "ltr"})
-                    v = _num(span.get_text(strip=True) if span
-                             else td.get_text(" ", strip=True))
-                    if _valid_masi(v):
-                        log.info(f"      MASI20 (label) from {url}: {v}")
-                        return v
-
-            # Layer 2: generic row parser — label lookup
-            rows = _parse_table_rows(r.text)
-            for lbl in ["Valeur", "Valeur indice", "MSI20", "MASI 20", "Index Value"]:
-                raw = next((v for k, v in rows.items() if lbl.lower() in k.lower()), None)
-                if raw:
-                    v = _num(raw)
-                    if _valid_masi(v):
-                        log.info(f"      MASI20 (row) from {url}: {v}")
-                        return v
-
-            # Layer 3: tolerant scan — any MASI table, any plausible 4-5 digit value
-            for table in soup.find_all("table"):
-                text_up = table.get_text(" ", strip=True).upper()
-                if "MASI" not in text_up:
-                    continue
-                for row in table.find_all("tr"):
-                    cells = [c.get_text(strip=True) for c in row.find_all(["td", "th"])]
-                    for cell in cells:
-                        v = _num(cell)
-                        if _valid_masi(v):
-                            log.info(f"      MASI20 (scan) from {url}: {v}")
-                            return v
-        except Exception as e:
-            log.warning(f"      {url}: {e}")
-
-    return None
-
-
-def write_masi20(valeur: float, target_date: date) -> str:
+def write_masi20(m: dict, target_date: date) -> str:
     path = DATA_DIR / "MASI20.xlsx"
     COLS = MASI20_COLS
+    valeur = m["valeur"]
     new_row = {
         "séance":           target_date.strftime("%d/%m/%Y"),
         "code indice":      "MSI20",
         "libellé indice":   "MASI 20",
         "valeur indice":    valeur,
-        "plus haut":        None,
-        "plus bas":         None,
-        "Variation veille": None,
-        "Variation 31/12":  None,
+        "plus haut":        m.get("haut"),
+        "plus bas":         m.get("bas"),
+        "Variation veille": m.get("var_veille"),
+        "Variation 31/12":  m.get("var_ytd"),
     }
     if path.exists():
         df = pd.read_excel(path, dtype=str)
@@ -450,7 +650,9 @@ def write_masi20(valeur: float, target_date: date) -> str:
         df["_dt"] = pd.to_datetime(df["séance"], dayfirst=True, errors="coerce")
         mask = df["_dt"].dt.date == target_date
         if mask.any():
-            df.loc[mask, "valeur indice"] = valeur
+            for col, val in new_row.items():
+                if val is not None and col in COLS[3:]:
+                    df.loc[mask, col] = val
             df.drop(columns=["_dt"])[COLS].to_excel(path, index=False)
         else:
             pd.concat([pd.DataFrame([new_row], columns=COLS),
@@ -483,6 +685,9 @@ def main():
     if today.weekday() >= 5:
         log.info(f"Weekend — skipping")
         return 0
+    if today in MOROCCO_HOLIDAYS:
+        log.info(f"Moroccan public holiday — skipping")
+        return 0
 
     log.info("=" * 64)
     log.info(f"  MASI20 Scraper — {today.strftime('%A %d/%m/%Y')}")
@@ -511,11 +716,13 @@ def main():
         time.sleep(1.0)
 
     log.info(f"\n  Scraping MASI20 index…")
-    masi_val = scrape_masi20(session)
-    if masi_val:
-        log.info(f"    {write_masi20(masi_val, today)}")
+    masi = scrape_masi20(session)
+    masi_val = masi["valeur"] if masi else None
+    if masi:
+        log.info(f"    {write_masi20(masi, today)}")
     else:
-        log.warning("    ⚠️  MASI20 not found — check futures page structure")
+        log.warning("    ⚠️  MASI20 not found — check the index page / data/bvc_endpoints.json")
+    _Chrome.quit()
 
     (DATA_DIR / "last_scrape.json").write_text(json.dumps({
         "date": today.isoformat(), "ok": ok, "fail": fail,
