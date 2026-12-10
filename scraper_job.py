@@ -549,7 +549,8 @@ def scrape_masi20(session: requests.Session) -> dict | None:
     var = f.get("change_pct")
     if var is None and f.get("prev_close"):
         var = (v / f["prev_close"] - 1) * 100
-    return {"valeur": v, "haut": f.get("high"), "bas": f.get("low"),
+    nz = lambda x: x if x else None          # the page shows 0 for missing high/low
+    return {"valeur": v, "haut": nz(f.get("high")), "bas": nz(f.get("low")),
             "var_veille": var, "var_ytd": f.get("ytd_pct"), "veille": f.get("prev_close")}
 
 
