@@ -9,6 +9,9 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
+permissions:
+  contents: write          # lets the built-in GITHUB_TOKEN push the data commit
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
@@ -18,7 +21,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4.2.2
         with:
-          token: ${{ secrets.GH_PAT }}
           fetch-depth: 1
 
       - name: Set up Python 3.11
@@ -31,7 +33,7 @@ jobs:
         run: |
           pip install -q --upgrade pip
           pip install -q pandas openpyxl xlrd requests \
-                         beautifulsoup4 lxml urllib3
+                         beautifulsoup4 lxml urllib3 selenium
 
       - name: Run scraper
         run: python scraper_job.py

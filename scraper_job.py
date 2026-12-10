@@ -24,7 +24,8 @@ import logging
 import re
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pandas as pd
@@ -535,7 +536,8 @@ def scrape_ticker(ticker: str, session: requests.Session) -> dict:
              f"high={f.get('high')} low={f.get('low')}")
     return {"price": f.get("price"), "open": f.get("open"), "high": f.get("high"),
             "low": f.get("low"), "qty": f.get("qty_traded"), "vol": f.get("volume_mad"),
-            "ntrans": f.get("n_trans"), "cap": f.get("capitalisation")}
+            "ntrans": f.get("n_trans"), "cap": f.get("capitalisation"),
+            "prev_close": f.get("prev_close")}
 
 
 def scrape_masi20(session: requests.Session) -> dict | None:
@@ -548,7 +550,7 @@ def scrape_masi20(session: requests.Session) -> dict | None:
     if var is None and f.get("prev_close"):
         var = (v / f["prev_close"] - 1) * 100
     return {"valeur": v, "haut": f.get("high"), "bas": f.get("low"),
-            "var_veille": var, "var_ytd": f.get("ytd_pct")}
+            "var_veille": var, "var_ytd": f.get("ytd_pct"), "veille": f.get("prev_close")}
 
 
 def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -680,14 +682,47 @@ def fix_masi20_bad_values(path: Path) -> None:
     df.to_excel(path, index=False)
 
 
+def _is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in MOROCCO_HOLIDAYS
+
+
+def _prev_trading_day(d: date) -> date:
+    d -= timedelta(days=1)
+    while not _is_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def target_session(now: datetime | None = None) -> tuple[date, str]:
+    """Which session's close the BVC pages show right now (Casablanca time).
+    GitHub often starts scheduled runs hours late, so the date written must come
+    from the clock, not from 'today':
+      • trading day, after 15:40  → today's close            ("close")
+      • trading day, 09:30–15:40  → session in progress: only the previous
+                                    close is final           ("prev_close")
+      • before 09:30 / non-trading day → page still shows the last close
+                                    → last trading day       ("close")"""
+    now = now or datetime.now(ZoneInfo("Africa/Casablanca"))
+    today, mins = now.date(), now.hour * 60 + now.minute
+    if _is_trading_day(today) and mins >= 15 * 60 + 40:
+        return today, "close"
+    if _is_trading_day(today) and mins >= 9 * 60 + 30:
+        return _prev_trading_day(today), "prev_close"
+    return _prev_trading_day(today), "close"
+
+
+def _as_close(scrape: dict, mode: str) -> dict:
+    """In 'prev_close' mode keep only yesterday's close; today's intraday
+    open/high/low/volumes belong to an unfinished session and are dropped."""
+    if mode == "close" or not scrape.get("price"):
+        return scrape
+    return {"price": scrape.get("prev_close")}
+
+
 def main():
-    today = date.today()
-    if today.weekday() >= 5:
-        log.info(f"Weekend — skipping")
-        return 0
-    if today in MOROCCO_HOLIDAYS:
-        log.info(f"Moroccan public holiday — skipping")
-        return 0
+    today, mode = target_session()
+    log.info(f"  Run at {datetime.now(ZoneInfo('Africa/Casablanca')):%a %d/%m/%Y %H:%M} "
+             f"Casablanca → writing session {today:%d/%m/%Y} ({mode})")
 
     log.info("=" * 64)
     log.info(f"  MASI20 Scraper — {today.strftime('%A %d/%m/%Y')}")
@@ -707,7 +742,7 @@ def main():
 
     for i, ticker in enumerate(TICKERS, 1):
         log.info(f"\n  [{i:02d}/{len(TICKERS)}] {ticker} — {TICKER_NAMES.get(ticker,'?')}…")
-        scrape = scrape_ticker(ticker, session)
+        scrape = _as_close(scrape_ticker(ticker, session), mode)
         status = write_ticker(ticker, scrape, today)
         log.info(f"    → {status}")
         results[ticker] = status
@@ -717,6 +752,9 @@ def main():
 
     log.info(f"\n  Scraping MASI20 index…")
     masi = scrape_masi20(session)
+    if masi and mode == "prev_close":
+        masi = ({"valeur": masi["veille"], "haut": None, "bas": None,
+                 "var_veille": None, "var_ytd": None} if masi.get("veille") else None)
     masi_val = masi["valeur"] if masi else None
     if masi:
         log.info(f"    {write_masi20(masi, today)}")
