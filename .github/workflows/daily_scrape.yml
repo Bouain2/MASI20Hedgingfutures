@@ -4,10 +4,14 @@ on:
   schedule:
     # Morocco = UTC+1 year-round (no DST). 15:45 Morocco = 14:45 UTC
     - cron: "45 14 * * 1-5"
+    # Backup: GitHub often delays or skips scheduled runs. The job is
+    # idempotent (same session → same rows), so a second run is harmless.
+    - cron: "17 19 * * 1-5"
   workflow_dispatch:
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+concurrency:
+  group: daily-scrape
+  cancel-in-progress: false
 
 permissions:
   contents: write          # lets the built-in GITHUB_TOKEN push the data commit
@@ -19,12 +23,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5.6.0
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -75,6 +79,7 @@ jobs:
             
             echo ""
             echo "=== Pushing to repository ==="
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
             git push
             echo "✅ Push successful"
           fi
