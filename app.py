@@ -131,6 +131,33 @@ def _get_chrome_service():
         return _Svc()
 
 
+_FUT_MONTH_CODE = {3: "MAR", 6: "JUI", 9: "SEP", 12: "DEC"}
+
+
+def active_futures(today=None, n: int = 4) -> dict:
+    """The next `n` quarterly MASI20 futures still trading, {code: expiry},
+    e.g. {"DEC26": 2026-12-18, "MAR27": …}. A contract stays listed through its
+    expiry day, then rolls off automatically and the next one is added."""
+    today = today or date.today()
+    out, y = {}, today.year
+    while len(out) < n:
+        for m in (3, 6, 9, 12):
+            exp = third_friday_expiry(y, m)
+            if exp >= today and len(out) < n:
+                out[f"{_FUT_MONTH_CODE[m]}{y % 100:02d}"] = exp
+        y += 1
+    return out
+
+
+def _fut_code_aliases(code: str) -> list:
+    mon, yy = code[:3], code[3:]
+    alts = {"JUI": ["JUI", "JUN"]}.get(mon, [mon])
+    return [f"{a}{sep}{yy}" for a in alts for sep in ("", " ")]
+
+
+_ACTIVE_FUTURES = active_futures()
+
+
 def _get_chrome_opts(headless: bool = True):
     from selenium.webdriver.chrome.options import Options as _Opts
     opts = _Opts()
@@ -264,6 +291,35 @@ def _read_ticker_file(ticker: str, data_dir: Path) -> "pd.DataFrame | None":
         return df
     except Exception:
         return None
+
+
+MAX_RETURN_GAP_DAYS = 7   # longest normal BVC break (holiday + weekend) is < 1 week
+
+
+def log_returns(px, max_gap_days: int = MAX_RETURN_GAP_DAYS):
+    """Daily log-returns that ignore holes in the data.
+    A return spanning more than `max_gap_days` calendar days (e.g. the missing
+    Aug–Dec 2026 sessions) is set to NaN instead of counting a multi-month move
+    as one day, which would distort volatility, betas, TE and the signals."""
+    r = np.log(px / px.shift(1))
+    try:
+        idx = pd.to_datetime(pd.Index(px.index))
+        gap = pd.Series(idx, index=px.index).diff().dt.days
+        r.loc[(gap > max_gap_days).values] = np.nan
+    except Exception:
+        pass
+    return r
+
+
+def data_gaps(px, max_gap_days: int = MAX_RETURN_GAP_DAYS) -> list:
+    """[(last date before gap, first date after gap, calendar days)]."""
+    try:
+        idx = pd.to_datetime(pd.Index(px.dropna(how="all").index)).sort_values()
+        d = pd.Series(idx).diff().dt.days
+        return [(idx[i - 1].date(), idx[i].date(), int(d.iloc[i]))
+                for i in range(1, len(idx)) if d.iloc[i] > max_gap_days]
+    except Exception:
+        return []
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1745,7 +1801,7 @@ def run_rebalance(prices, volumes, liq_frac=LIQ_TARGET_FRAC, n_assets=N_ASSETS,
     if len(stock_cols) < 3:
         return {"error": f"Seulement {len(stock_cols)} ticker(s) chargé(s). Minimum 3 requis."}
 
-    rets = np.log(prices / prices.shift(1)).dropna()
+    rets = log_returns(prices).dropna()
     r_stocks = rets[stock_cols].dropna(how="all")
     r_index = rets["MASI20"].reindex(r_stocks.index).fillna(0)
     common = r_stocks.index.intersection(r_index.dropna().index)
@@ -1905,9 +1961,7 @@ def _get_live_masi20(sess, prices_df):
 
 
 def _get_market_futures_prices():
-    LABEL_MAP = {"DEC26":"DEC26","MAR27":"MAR27",
-                 "JUI27":"JUI27","JUN27":"JUI27","JUI 27":"JUI27","JUN 27":"JUI27",
-                 "SEP27":"SEP27","SEP 27":"SEP27"}
+    LABEL_MAP = {alias: code for code in _ACTIVE_FUTURES for alias in _fut_code_aliases(code)}
     result = {}
     for fname in ["futures_selenium.json", "futures_manual.json"]:
         lf = LOG_DIR / fname
@@ -1948,12 +2002,7 @@ def _get_market_futures_prices():
     return result
 
 
-FUTURES_CONTRACTS = [
-    ("MASI20 FUTURE DEC26",  ["DEC26","DEC 26"]),
-    ("MASI20 FUTURE MAR27",  ["MAR27","MAR 27"]),
-    ("MASI20 FUTURE JUI27",  ["JUI27","JUN27","JUI 27","JUN 27"]),
-    ("MASI20 FUTURE SEP27",  ["SEP27","SEP 27"]),
-]
+FUTURES_CONTRACTS = [(f"MASI20 FUTURE {c}", _fut_code_aliases(c)) for c in _ACTIVE_FUTURES]
 FUTURES_COLS = ["Instr.","Cours Réf.","Ouverture","Dernier","Volume","Var. %","+Haut",
                 "+Bas","Bid","Qté Bid","Ask","Qté Ask","Nb Trans.","Pos. Ouv."]
 MASI20_COLS = ["Valeur","Veille","Variation (pts)","Variation (%)","+ Haut jour","+ Bas jour","Date"]
@@ -2080,10 +2129,7 @@ def _build_futures_tables(data):
 # ─────────────────────────────────────────────────────────────────────────────
 #  ══ MASI20 FUTURES PRICER CONSTANTS  ═══════════════════════════════════════
 # ─────────────────────────────────────────────────────────────────────────────
-FUTURES_EXPIRIES = {
-    "DEC26": third_friday_expiry(2026, 12), "MAR27": third_friday_expiry(2027, 3),
-    "JUI27": third_friday_expiry(2027, 6),  "SEP27": third_friday_expiry(2027, 9),
-}
+FUTURES_EXPIRIES = dict(_ACTIVE_FUTURES)        # rolls automatically
 BKAM_LOG = LOG_DIR / "bkam_rates.json"
 
 DIVIDEND_SCHEDULE = {
@@ -2457,12 +2503,19 @@ def page_dashboard(prices, volumes, meta):
     if sess["is_live"]:
         col_live, col_btn = st.columns([4, 1])
         col_live.success(f"🟢 {sess['message']}")
-        if col_btn.button("🔄 Actualiser", use_container_width=True,
+        if col_btn.button("🔄 Actualiser", width="stretch",
                           help="Recharge les dernières données sans quitter la page."):
             st.cache_data.clear()
             st.rerun()
     else:
         st.warning(f"🔴 {sess['message']}")
+
+    if prices is not None and "MASI20" in prices.columns:
+        gaps = data_gaps(prices["MASI20"])
+        if gaps:
+            txt = ", ".join(f"{a:%d/%m/%Y} → {b:%d/%m/%Y} ({n} j)" for a, b, n in gaps[-3:])
+            st.info(f"⚠️ Trou(s) dans l'historique : {txt}. Les rendements qui enjambent "
+                    "un trou sont exclus des calculs (vol, β, TE, signaux).")
 
     k1, k2, k3, k4 = st.columns(4)
     if masi_live:
@@ -2499,7 +2552,7 @@ def page_dashboard(prices, volumes, meta):
 
     beta_lasso = beta_bayes = None
     if latest and prices is not None and "MASI20" in prices.columns:
-        rets     = np.log(prices / prices.shift(1)).dropna()
+        rets     = log_returns(prices).dropna()
         r_masi   = rets["MASI20"].dropna()
         var_masi = float(r_masi.var())
 
@@ -2556,7 +2609,7 @@ def page_dashboard(prices, volumes, meta):
                                              opacity=0.75))
         fig.update_layout(template="plotly_dark", height=360, yaxis_title="Base 100",
                           legend=dict(orientation="h", y=-0.25), margin=dict(t=10, b=60))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     if latest:
         st.subheader("⚖️ Poids du portefeuille de couverture")
@@ -2571,13 +2624,13 @@ def page_dashboard(prices, volumes, meta):
                 df_w  = pd.DataFrame([
                     {"Ticker": t, "Société": TICKER_NAMES.get(t,t), "Poids (%)": round(v*100,2)}
                     for t,v in sorted(wdict.items(), key=lambda x:-x[1])])
-                st.dataframe(df_w, hide_index=True, use_container_width=True)
+                st.dataframe(df_w, hide_index=True, width="stretch")
                 if wdict:
                     fig_p = go.Figure(go.Pie(labels=list(wdict.keys()),
                                              values=[v*100 for v in wdict.values()], hole=0.42))
                     fig_p.update_layout(template="plotly_dark", height=240,
                                         showlegend=True, margin=dict(t=5,b=5,l=5,r=5))
-                    st.plotly_chart(fig_p, use_container_width=True)
+                    st.plotly_chart(fig_p, width="stretch")
 
     st.divider()
     st.subheader("📁 Statut des fichiers de données")
@@ -2590,7 +2643,7 @@ def page_dashboard(prices, volumes, meta):
             "Observations": m.get("rows", 0),
             "Dernière date": m.get("last_date", "—"),
             "Dernier cours": f"{m['last_close']:,.2f} MAD" if m.get("last_close") else "—"})
-    st.dataframe(pd.DataFrame(rows_status), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame(rows_status), hide_index=True, width="stretch")
 
 
 def page_scraper(meta):
@@ -2634,7 +2687,7 @@ def page_scraper(meta):
         n_sel = len(ticker_sel)
         st.markdown(f"**{n_sel} ticker(s) sélectionné(s)**")
         scrape_btn = st.button(f"▶️ Lancer le scrape ({n_sel} ticker{'s' if n_sel > 1 else ''})",
-                               type="primary", use_container_width=True, disabled=(n_sel == 0),
+                               type="primary", width="stretch", disabled=(n_sel == 0),
                                key="scrape_stocks_btn")
         if n_sel == 0:
             st.info("👆 Sélectionnez au moins un ticker pour activer le bouton.")
@@ -2697,7 +2750,7 @@ def page_scraper(meta):
                     "Quantité": f"{s['qty_traded']:,.0f}" if s.get("qty_traded") else "—",
                     "Capitalisation": f"{cap/1e9:,.2f} Md" if cap and cap > 1e6 else (f"{cap:,.0f}" if cap else "—"),
                     "Statut": "✅" if ok else f"❌ {(s.get('error') or '')[:40]}"})
-            st.dataframe(pd.DataFrame(rows_r), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(rows_r), hide_index=True, width="stretch")
             if ok_count == n_sel:
                 st.success(f"✅ {ok_count}/{n_sel} tickers scrapés avec succès!")
             elif ok_count > 0:
@@ -2764,12 +2817,12 @@ def page_scraper(meta):
                 "Fichier": "✅" if (DATA_DIR / f"{t}.xlsx").exists() else "❌ Manquant",
                 "Lignes": m.get("rows", 0), "Dernière date": m.get("last_date", "—"),
                 "Dernier cours": f"{m['last_close']:,.2f} MAD" if m.get("last_close") else "—"})
-        st.dataframe(pd.DataFrame(rows_status), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows_status), hide_index=True, width="stretch")
 
     with tab2:
         st.subheader("MASI20 Futures — `casablanca-bourse.com/live-market/produits-derives`")
         if st.button("🔄 Scraper MASI20 Futures", type="primary",
-                     use_container_width=True, key="fut_scrape_btn"):
+                     width="stretch", key="fut_scrape_btn"):
             with st.spinner("Chargement de la page Produits dérivés…"):
                 fut = scrape_futures_selenium()
             _log_futures(fut)
@@ -2809,10 +2862,10 @@ def page_scraper(meta):
             st.caption(f"🕐 Données du : {ts}")
             fut_df, m20_df = _build_futures_tables(fut_data)
             st.markdown("#### 📊 Contrats MASI20 Futures")
-            st.dataframe(fut_df, hide_index=True, use_container_width=True)
+            st.dataframe(fut_df, hide_index=True, width="stretch")
             st.divider()
             st.markdown("#### 🏦 MASI 20 — Indice Spot")
-            st.dataframe(m20_df, hide_index=True, use_container_width=True)
+            st.dataframe(m20_df, hide_index=True, width="stretch")
         else:
             st.info("Cliquez **Scraper** pour charger les données futures MASI20.")
 
@@ -2838,7 +2891,7 @@ def page_scraper(meta):
         st.subheader("📉 Indice MASI20 — Enregistrement journalier")
         st.markdown("**Source directe :** page `live-market/indices/cours?symbol=MSI20` du site BVC.")
         if st.button("📡 Scraper le MASI20 depuis casablanca-bourse.com", type="primary",
-                     use_container_width=True, key="m20_direct_btn"):
+                     width="stretch", key="m20_direct_btn"):
             with st.spinner("Lecture de la page MASI20…"):
                 st.session_state["m20_direct"] = scrape_masi20_index()
         m20d = st.session_state.get("m20_direct")
@@ -2901,7 +2954,7 @@ def page_scraper(meta):
         if latest_futures:
             _, masi20_df_raw = _build_futures_tables(latest_futures)
             st.markdown(f"**Données depuis le dernier scrape Futures** · `{latest_ts}`")
-            st.dataframe(masi20_df_raw, hide_index=True, use_container_width=True)
+            st.dataframe(masi20_df_raw, hide_index=True, width="stretch")
             def _parse_masi_val(s):
                 try: return float(str(s).replace(" ","").replace(",",".").replace("—",""))
                 except Exception: return None
@@ -2924,7 +2977,7 @@ def page_scraper(meta):
             with col_m_b:
                 target_m20 = st.date_input("Date cible", value=target_m20, key="m20_tab3_date")
             if st.button("💾 Enregistrer dans MASI20.xlsx", type="primary",
-                         use_container_width=True, key="m20_save_futures"):
+                         width="stretch", key="m20_save_futures"):
                 if scraped_valeur:
                     m20_scrape = {"valeur": scraped_valeur, "haut": scraped_haut, "bas": scraped_bas,
                                   "var_veille": scraped_var_pct, "var_ytd": None,
@@ -2971,7 +3024,7 @@ def page_rebalance(prices, volumes):
     c1.metric("Tickers chargés", f"{len(stock_loaded)}")
     c2.metric("MASI20", "✅ Présent" if has_masi20 else "❌ Manquant")
     if prices is not None:
-        rets = np.log(prices/prices.shift(1)).dropna()
+        rets = log_returns(prices).dropna()
         r_s  = rets[stock_loaded].dropna(how="all")
         common = r_s.index.intersection(rets["MASI20"].dropna().index) if has_masi20 else r_s.index
         c3.metric("Jours alignés", f"{len(common)}")
@@ -3007,7 +3060,7 @@ def page_rebalance(prices, volumes):
     with st.expander("✏️ Éditer la composition de l'indice", expanded=False):
         edited_index = st.data_editor(
             seed_df,
-            hide_index=True, use_container_width=True, key="masi20_comp_editor",
+            hide_index=True, width="stretch", key="masi20_comp_editor",
             num_rows="dynamic",          # ← add / delete rows by hand
             column_config={
                 "Ticker":  st.column_config.TextColumn("Ticker", required=True,
@@ -3092,7 +3145,7 @@ def page_rebalance(prices, volumes):
     force_include = [ANCHOR_TICKER] if force_atw else None
 
     run_btn = st.button("🔄 Lancer le rééquilibrage maintenant",
-                        type="primary", use_container_width=True)
+                        type="primary", width="stretch")
     if run_btn:
         status_box = st.empty()
         def _cb(msg): status_box.info(msg)
@@ -3129,7 +3182,7 @@ def page_rebalance(prices, volumes):
                     {"Ticker": t, "Score BNS": round(v["bns_score"],5), "Rang": v["rank"],
                      "Exclus": "❌" if v["excluded"] else "✅", "N obs": v["n_obs"]}
                     for t,v in sorted(jf.items(), key=lambda x: x[1]["rank"])])
-                st.dataframe(jdf, hide_index=True, use_container_width=True)
+                st.dataframe(jdf, hide_index=True, width="stretch")
 
         c1, c2 = st.columns(2)
         for col, key, label in [(c1,"lasso","Adaptive Lasso + WAL + Vol + Sauts"),
@@ -3158,7 +3211,7 @@ def page_rebalance(prices, volumes):
                         return ["background-color: rgba(200,169,81,0.25); font-weight:700"] * len(row)
                     return [""] * len(row)
                 st.dataframe(df_w.style.apply(_hl_anchor, axis=1),
-                             hide_index=True, use_container_width=True)
+                             hide_index=True, width="stretch")
 
         all_tks = sorted(set(list(result["lasso"]["weights"]) + list(result["bayes"]["weights"])))
         fig = go.Figure()
@@ -3168,7 +3221,7 @@ def page_rebalance(prices, volumes):
                     y=[result["bayes"]["weights"].get(t,0)*100 for t in all_tks], marker_color="#FF5722")
         fig.update_layout(barmode="group", template="plotly_dark", height=320,
                           yaxis_title="Poids (%)", margin=dict(t=10))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     st.divider()
     st.subheader("📜 Historique des rééquilibrages")
@@ -3185,7 +3238,7 @@ def page_rebalance(prices, volumes):
                     "N stocks": len(d.get("stock_cols",[])), "Jours": d.get("n_days","")})
             except Exception:
                 pass
-        st.dataframe(pd.DataFrame(rows_h), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows_h), hide_index=True, width="stretch")
     else:
         st.info("Aucun historique. Lancez un premier rééquilibrage ci-dessus.")
 
@@ -3197,7 +3250,7 @@ HEDGE_BOOKS_FILE = RESULTS_DIR / "hedge_books.json"
 _GH_HEDGE_PATH   = "data/hedge_books.json"
 
 # Four active MASI20 futures contracts (Classeur1 maturity labels)
-HEDGE_CONTRACTS = ["FMASI20DEC26", "FMASI20MAR27", "FMASI20JUI27", "FMASI20SEP27"]
+HEDGE_CONTRACTS = [f"FMASI20{c}" for c in _ACTIVE_FUTURES]
 
 # Example seed (Classeur1.xlsx values on DEC/MAR; JUI27/SEP27 at zero — SEP26 expired)
 _CLASSEUR1_SEED = {
@@ -3399,7 +3452,7 @@ def page_hedge(prices, meta):
         seed_pos = pd.DataFrame(seed_rows)
 
     pos_edit = st.data_editor(
-        seed_pos, hide_index=True, use_container_width=True, key="hedge_pos_editor",
+        seed_pos, hide_index=True, width="stretch", key="hedge_pos_editor",
         num_rows="dynamic",          # ← add / delete contracts by hand
         column_config={
             "Symbol":       st.column_config.TextColumn("Symbol", required=True,
@@ -3488,7 +3541,7 @@ def page_hedge(prices, meta):
                  ("Notional courant","{:,.0f}"),("PnL latent","{:+,.2f}"),
                  ("PnL réalisé","{:+,.2f}"),("PnL total","{:+,.2f}")]:
         df_pnl_disp[c] = df_pnl[c].map(f.format)
-    st.dataframe(df_pnl_disp, hide_index=True, use_container_width=True)
+    st.dataframe(df_pnl_disp, hide_index=True, width="stretch")
 
     # Totals strip
     t1, t2, t3, t4 = st.columns(4)
@@ -3599,7 +3652,7 @@ def page_hedge(prices, meta):
                      ("Qté arrondie","{:,d}"),("Coût (MAD)","{:,.0f}"),("Frais (MAD)","{:,.0f}")]:
             df_basket_disp[c] = df_basket[c].map(lambda v, ff=f: ff.format(v))
         st.markdown(f"#### 🧺 Panier à **{direction_fr}**")
-        st.dataframe(df_basket_disp, hide_index=True, use_container_width=True)
+        st.dataframe(df_basket_disp, hide_index=True, width="stretch")
 
         # Coverage KPIs
         over_hedge = tot_cost - hedge_notional
@@ -3619,12 +3672,12 @@ def page_hedge(prices, meta):
                                      textposition="outside", marker_color="#2196F3"))
             fig_b.update_layout(template="plotly_dark", height=300,
                                 yaxis_title="Coût (MAD)", margin=dict(t=10))
-            st.plotly_chart(fig_b, use_container_width=True)
+            st.plotly_chart(fig_b, width="stretch")
         with cc2:
             sec = df_basket.groupby("Secteur")["Coût (MAD)"].sum().reset_index()
             fig_s = go.Figure(go.Pie(labels=sec["Secteur"], values=sec["Coût (MAD)"], hole=0.4))
             fig_s.update_layout(template="plotly_dark", height=300, margin=dict(t=10))
-            st.plotly_chart(fig_s, use_container_width=True)
+            st.plotly_chart(fig_s, width="stretch")
 
         csv = df_basket.to_csv(index=False, encoding="utf-8-sig")
         st.download_button("⬇️ Exporter le panier (CSV)", csv.encode("utf-8-sig"),
@@ -3635,7 +3688,7 @@ def page_hedge(prices, meta):
         st.markdown("#### 💾 Enregistrer ce book de couverture (suivi PnL)")
         sb1, sb2 = st.columns([2, 1])
         book_name = sb1.text_input("Nom du book", placeholder="ex: Hedge-2026-06-15", key="hedge_book_name")
-        if sb2.button("💾 Enregistrer le book", type="primary", use_container_width=True):
+        if sb2.button("💾 Enregistrer le book", type="primary", width="stretch"):
             if not book_name.strip():
                 st.error("Donnez un nom au book.")
             else:
@@ -3741,7 +3794,7 @@ def page_hedge(prices, meta):
             hedge_beta = None
             if prices is not None and "MASI20" in prices.columns and book.get("holdings"):
                 try:
-                    rets_all = np.log(prices / prices.shift(1)).dropna()
+                    rets_all = log_returns(prices).dropna()
                     r_masi   = rets_all["MASI20"].dropna()
                     held     = [t for t in book["holdings"] if t in rets_all.columns]
                     if held and len(r_masi) > 20:
@@ -3774,10 +3827,10 @@ def page_hedge(prices, meta):
 
             if not df_fut.empty:
                 st.markdown("**Jambe futures**")
-                st.dataframe(df_fut, hide_index=True, use_container_width=True)
+                st.dataframe(df_fut, hide_index=True, width="stretch")
             if not df_hedge.empty:
                 st.markdown("**Jambe panier d'actions (couverture)**")
-                st.dataframe(df_hedge, hide_index=True, use_container_width=True)
+                st.dataframe(df_hedge, hide_index=True, width="stretch")
 
             # Combined PnL bar
             fig_c = go.Figure(go.Bar(
@@ -3788,7 +3841,7 @@ def page_hedge(prices, meta):
                 textposition="outside"))
             fig_c.update_layout(template="plotly_dark", height=280,
                                 yaxis_title="PnL (MAD)", margin=dict(t=10))
-            st.plotly_chart(fig_c, use_container_width=True)
+            st.plotly_chart(fig_c, width="stretch")
 
             if st.button("🗑️ Supprimer ce book", key=f"del_book_{bidx}"):
                 books.pop(bidx)
@@ -3992,7 +4045,7 @@ def page_portfolio_tracking(prices, meta):
                                   "Cours": round(px, 2), "Qté": qty,
                                   "Coût": round(qty*px, 0)})
             if prev_rows:
-                st.dataframe(pd.DataFrame(prev_rows), hide_index=True, use_container_width=True)
+                st.dataframe(pd.DataFrame(prev_rows), hide_index=True, width="stretch")
                 tot_cost = sum(r["Coût"] for r in prev_rows)
                 cost = _compute_transaction_cost(tot_cost)
                 c1, c2 = st.columns(2)
@@ -4031,7 +4084,7 @@ def page_portfolio_tracking(prices, meta):
                     m4.metric("Frais d'entrée", f"{pf.get('entry_fees',0):,.0f} MAD")
                     if snap["rows"]:
                         st.dataframe(pd.DataFrame(snap["rows"]), hide_index=True,
-                                     use_container_width=True)
+                                     width="stretch")
                     if st.button("🗑️ Supprimer", key=f"del_pf_{i}"):
                         portfolios.pop(i)
                         _save_portfolios(portfolios)
@@ -4052,7 +4105,7 @@ def page_portfolio_tracking(prices, meta):
                     "Rdt %": round((snap["pnl"]/snap["nav_entry"]*100) if snap["nav_entry"] else 0, 2),
                     "# Lignes": len(pf.get("holdings", {}))})
             df_comp = pd.DataFrame(comp_rows)
-            st.dataframe(df_comp, hide_index=True, use_container_width=True)
+            st.dataframe(df_comp, hide_index=True, width="stretch")
             if len(df_comp) > 0:
                 fig = go.Figure(go.Bar(x=df_comp["Portefeuille"], y=df_comp["Rdt %"],
                                        marker_color=GOLD,
@@ -4060,7 +4113,7 @@ def page_portfolio_tracking(prices, meta):
                                        textposition="outside"))
                 fig.update_layout(template="plotly_dark", height=300,
                                   yaxis_title="Rendement %", margin=dict(t=10))
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
 
 def page_liquidity():
@@ -4081,7 +4134,7 @@ def page_liquidity():
     if df_liq.index.name is None and "Ticker" not in df_liq.columns:
         df_liq = df_liq.reset_index().rename(columns={"index": "Ticker"})
     st.subheader("Scores de liquidité par ticker")
-    st.dataframe(df_liq, use_container_width=True)
+    st.dataframe(df_liq, width="stretch")
 
     c1, c2 = st.columns(2)
     c1.metric("WAL Lasso", f"{latest['lasso'].get('wal','—')}")
@@ -4106,7 +4159,7 @@ def page_liquidity():
                                text=[f"{w:.1f}%" for w in weights], textposition="outside"))
         fig.update_layout(template="plotly_dark", height=300,
                           yaxis_title="Poids (%)", margin=dict(t=10))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     with st.expander("📐 Méthodologie WAL"):
         st.markdown(r"""
@@ -4178,7 +4231,7 @@ def page_pricer(prices, meta):
                     "Taux zéro (%)":  r.get("zero_rate_pct",
                                             round(r.get("zero_rate", 0) * 100, 4)),
                 } for r in sorted(zero_rates, key=lambda x: x.get("maturity_years", 0))]
-                st.dataframe(pd.DataFrame(curve_rows), hide_index=True, use_container_width=True)
+                st.dataframe(pd.DataFrame(curve_rows), hide_index=True, width="stretch")
             except Exception as e:
                 st.warning(f"Courbe non affichable : {e}")
         elif par_rates:
@@ -4208,13 +4261,13 @@ def page_pricer(prices, meta):
             "F marché": round(mkt, 2) if mkt else "—",
             "Base (marché−théo)": round(basis, 2) if basis is not None else "—"})
     if price_rows:
-        st.dataframe(pd.DataFrame(price_rows), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(price_rows), hide_index=True, width="stretch")
 
     # ── Dividend breakdown ───────────────────────────────────────────────────
     with st.expander("💵 Détail de l'ajustement dividendes"):
         sel = st.selectbox("Contrat", list(div_detail.keys()) if div_detail else [])
         if sel and div_detail.get(sel):
-            st.dataframe(pd.DataFrame(div_detail[sel]), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(div_detail[sel]), hide_index=True, width="stretch")
 
     with st.expander("📐 Formule du pricer"):
         st.markdown(r"""
@@ -4355,7 +4408,7 @@ def page_tomorrow_signal(prices, meta):
         st.error("MASI20.xlsx requis.")
         return
 
-    rets = np.log(prices["MASI20"] / prices["MASI20"].shift(1)).dropna()
+    rets = log_returns(prices["MASI20"]).dropna()
     if len(rets) < 60:
         st.warning(f"Historique insuffisant ({len(rets)} jours). Min 60.")
         return
